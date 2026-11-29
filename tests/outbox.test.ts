@@ -4,6 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OutboxWatcher } from "../outbox";
 
+// settleMs for "settled right now": ctime has sub-ms precision and can be ahead of Date.now(),
+// so a just-written file looks "from the future" and would be skipped with 0.
+const NOW = -1000;
+
 function tmp() { return mkdtempSync(join(tmpdir(), "outbox-test-")); }
 
 describe("OutboxWatcher", () => {
@@ -13,7 +17,7 @@ describe("OutboxWatcher", () => {
       writeFileSync(join(dir, "a.txt"), "A");
       writeFileSync(join(dir, "b.txt"), "B");
       const seen: string[] = [];
-      const w = new OutboxWatcher(dir, async (_p, name) => { seen.push(name); if (name === "a.txt") throw new Error("boom"); }, 1000, 0);
+      const w = new OutboxWatcher(dir, async (_p, name) => { seen.push(name); if (name === "a.txt") throw new Error("boom"); }, 1000, NOW);
       await w.start();
       w.stop();
       expect(seen.sort()).toEqual(["a.txt", "b.txt"]);
@@ -34,7 +38,7 @@ describe("OutboxWatcher", () => {
       writeFileSync(join(dir, ".hidden"), "x");
       symlinkSync("/etc/hostname", join(dir, "link"));
       mkdirSync(join(dir, "sub"));
-      const w = new OutboxWatcher(dir, async (_p, n) => { seen.push(n); }, 1000, 0);
+      const w = new OutboxWatcher(dir, async (_p, n) => { seen.push(n); }, 1000, NOW);
       await w.start(); w.stop();
       expect(seen).toEqual([]);
       expect(readdirSync(dir).sort()).toEqual([".hidden", "link", "sub"]);
@@ -48,7 +52,7 @@ describe("OutboxWatcher", () => {
       let release!: () => void;
       const gate = new Promise<void>((r) => (release = r));
       const seen: string[] = [];
-      const w = new OutboxWatcher(dir, async (_p, n) => { seen.push(n); await gate; }, 1000, 0);
+      const w = new OutboxWatcher(dir, async (_p, n) => { seen.push(n); await gate; }, 1000, NOW);
       const first = w.scan();
       await Bun.sleep(20); // first scan is now inside the slow handler, file still on disk
       await w.scan(); // overlapping poll: must be a no-op
