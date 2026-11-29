@@ -4,7 +4,7 @@ import { mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { createRelay, type Relay } from "./relay";
 import { createPiClient, type PiClient, type PiResponse } from "./pi-client";
 import { scanSessions, formatSessionDate, type SessionInfo } from "./sessions";
-import { MatrixClient, splitText, type ChatApi } from "./matrix";
+import { MatrixClient, MAX_BYTES, splitText, type ChatApi } from "./matrix";
 import { InjectWatcher } from "./inject";
 import { OutboxWatcher } from "./outbox";
 
@@ -893,7 +893,13 @@ export class Gateway {
   // (pi never sees them); the watcher deletes the file regardless.
   async sendOutbox(path: string, name: string): Promise<void> {
     try {
-      if ((await stat(path)).size > MAX_UPLOAD_BYTES) throw new Error(`too large (limit ${MAX_UPLOAD_BYTES >> 20} MB)`);
+      const size = (await stat(path)).size;
+      // A .md that fits one message reads better inline than as a download.
+      if (name.endsWith(".md") && size <= MAX_BYTES) {
+        await this.api.send(this.homeRoom, `**${name}**\n\n---\n\n${await readFile(path, "utf8")}`, "md");
+        return;
+      }
+      if (size > MAX_UPLOAD_BYTES) throw new Error(`too large (limit ${MAX_UPLOAD_BYTES >> 20} MB)`);
       await this.api.sendFile(this.homeRoom, name, await readFile(path), Bun.file(path).type.split(";")[0]!);
     } catch (err) {
       console.error(`[outbox] ${name}: ${err instanceof Error ? err.message : String(err)}`);

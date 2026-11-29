@@ -89,7 +89,7 @@ For example, juggling multiple sessions:
 
 Attach a photo, file, voice message or video in your Matrix client. `kklaw` downloads it into `UPLOAD_DIR` (name sanitized, timestamp prefix) and tells Pi `file from user: <path>`, plus your caption if you wrote one. Pi reads the file with its own tools; photos are not passed to the model directly (XXX). Limit: 50 MB. If `UPLOAD_DIR` is unset, attachments are refused with a message.
 
-**Pi → you:** Pi sends a file by *copying* it into `OUTBOX_DIR` (`cp report.pdf ~/.pi/agent/outbox/`). `kklaw` uploads it to the home room (images, audio and video show as such, the rest as files) and then deletes it from the outbox, whether or not the send worked; a failure shows up as `❌ couldn't send <name>: <reason>` in the room (Pi doesn't see it). Limit: 50 MB. No captions; Pi says what it sent in its reply. The agent instruction is in `AGENTS.md`, which Pi reads because it runs in this directory.
+**Pi → you:** Pi sends a file by *copying* it into `OUTBOX_DIR` (`cp report.pdf ~/.pi/agent/outbox/`). `kklaw` uploads it to the home room (images, audio and video show as such, the rest as files; a `.md` of at most 12000 bytes is posted as a message headed by its file name and a divider, not as an attachment) and then deletes it from the outbox, whether or not the send worked; a failure shows up as `❌ couldn't send <name>: <reason>` in the room (Pi doesn't see it). Limit: 50 MB. No captions; Pi says what it sent in its reply. The agent instruction is in `AGENTS.md`, which Pi reads because it runs in this directory.
 
 Use `!` to run a shell command — e.g. `!ls -l uploads/`. Your LLM sees the output on the next turn. Use `!!` with the same syntax to run a command without later injecting its output into the LLM context.
 
