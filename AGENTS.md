@@ -74,6 +74,7 @@ Every `get_state` response stores `sessionId` in `Gateway.currentSessionId`, so 
 - **Error bubbling**: Pi errors with no stream content surface as a new `❌ Error:` message. `piErrorSent` prevents double-surfacing across `message_end` + `agent_end`.
 - **Verbosity**: `-v` = key events/states + error context, `-vv` = + `requestPi` raw + message summaries, `-vvv` = + full event JSON + raw stdout lines. Pi errors always go to stderr.
 - **Tool arg preview**: per-tool status message shows a short arg preview — `path` for `read`/`write`/`edit`, first line of `command` for `bash`, first non-comment line of `code` for `codemode`. Nested tool calls each send their own message — XXX: flood risk if a script batches many calls.
+- **Tool messages are `m.notice`**: the per-tool `🔧` message and its `✅` edit are sent with `notice=true` (`send`/`edit`, `msgtype: m.notice`), which the default push rule `.m.rule.suppress_notices` doesn't notify for, so a run pings only for the `🔧 N tools used` summary and the reply (both `m.text`). The edit must be a notice too, or the message would change type. Element dims notices. Relies on the user's default push rules.
 
 ## Known gaps (marked `XXX` in code)
 

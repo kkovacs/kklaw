@@ -15,8 +15,8 @@ export type Fmt = "md" | "pre" | undefined;
 
 // What Gateway needs from a chat transport.
 export interface ChatApi {
-  send(roomId: string, text: string, fmt?: Fmt): Promise<string>; // returns first event id
-  edit(roomId: string, eventId: string, text: string, fmt?: Fmt): Promise<void>;
+  send(roomId: string, text: string, fmt?: Fmt, notice?: boolean): Promise<string>; // returns first event id
+  edit(roomId: string, eventId: string, text: string, fmt?: Fmt, notice?: boolean): Promise<void>;
   typing(roomId: string, on?: boolean): Promise<void>; // on (default) or off
   react(roomId: string, eventId: string, emoji: string): Promise<void>;
   download(mxc: string, maxBytes: number): Promise<Buffer>; // attachment from the user
@@ -102,8 +102,9 @@ export function tablesToCode(md: string): string {
 }
 
 // Element renders only formatted_body for bot messages; it won't parse Markdown itself.
-function content(text: string, fmt: Fmt): Record<string, unknown> {
-  const c: Record<string, unknown> = { msgtype: "m.text", body: text };
+// notice = m.notice: the default push rules don't notify for it (used for tool noise).
+function content(text: string, fmt: Fmt, notice = false): Record<string, unknown> {
+  const c: Record<string, unknown> = { msgtype: notice ? "m.notice" : "m.text", body: text };
   if (fmt === "md") {
     c.format = "org.matrix.custom.html";
     // Raw HTML in pi's prose ("use the <b> tag") must show literally, not render: escape it.
@@ -288,10 +289,10 @@ export class MatrixClient implements ChatApi {
     return this.call("PUT", `/rooms/${encodeURIComponent(roomId)}/send/${type}/${crypto.randomUUID()}`, content);
   }
 
-  async send(roomId: string, text: string, fmt?: Fmt): Promise<string> {
+  async send(roomId: string, text: string, fmt?: Fmt, notice = false): Promise<string> {
     let first = "";
     for (const chunk of splitText(text)) {
-      const r = await this.put(roomId, "m.room.message", content(chunk, fmt));
+      const r = await this.put(roomId, "m.room.message", content(chunk, fmt, notice));
       first ||= r.event_id;
     }
     this.reannounceTyping(roomId);
@@ -300,8 +301,8 @@ export class MatrixClient implements ChatApi {
 
   // Edits are separate events (m.replace). XXX: no length handling here; the
   // caller (index.ts streaming editor) keeps text under MAX_BYTES.
-  async edit(roomId: string, eventId: string, text: string, fmt?: Fmt): Promise<void> {
-    const c = content(text, fmt);
+  async edit(roomId: string, eventId: string, text: string, fmt?: Fmt, notice = false): Promise<void> {
+    const c = content(text, fmt, notice);
     await this.put(roomId, "m.room.message", {
       ...c,
       body: "* " + text.slice(0, 2000), // fallback for clients without edit support

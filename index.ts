@@ -299,7 +299,7 @@ export class Gateway {
           const preview = toolArgPreview(toolName, args as Record<string, unknown> | undefined);
           const text = preview ? `🔧 ${toolName} ${preview}` : `🔧 ${toolName}...`;
           try {
-            const id = await this.api.send(this.currentChatId, text);
+            const id = await this.api.send(this.currentChatId, text, undefined, true);
             if (toolCallId) this.toolMessages.set(toolCallId, { msgId: id, startText: text });
           } catch (err) {
             dbg(1, `[matrix] send tool start failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -315,7 +315,7 @@ export class Gateway {
       if (toolName && typeof toolName === 'string' && this.currentChatId) {
         const entry = toolCallId ? this.toolMessages.get(toolCallId) : undefined;
         if (entry) {
-          this.api.edit(this.currentChatId, entry.msgId, entry.startText.replace("🔧", "✅"))
+          this.api.edit(this.currentChatId, entry.msgId, entry.startText.replace("🔧", "✅"), undefined, true)
             .catch((err: Error) => {
               dbg(1, `[matrix] edit tool end failed: ${err.message}`);
             });
