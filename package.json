@@ -8,8 +8,5 @@
   },
   "peerDependencies": {
     "typescript": "^5.9.3"
-  },
-  "dependencies": {
-    "grammy": "^1.43.0"
   }
 }

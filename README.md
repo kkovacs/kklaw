@@ -1,8 +1,8 @@
 # There are many personal agents, but this one is _mine_. 🫡
 
-**Lightweight gateway to connect a [Pi / π](https://pi.dev) CLI to Telegram**
+**Lightweight gateway to connect a [Pi / π](https://pi.dev) CLI to Matrix**
 
-A tiny self-hosted Telegram bot to talk to your Pi AI agent harness. Supports switching Pi sessions directly from your phone to keep context on leash. Supports tasking Pi from shell (normal `cron` or `at`) inside the main context so you can follow up.
+A tiny self-hosted Matrix bot to talk to your Pi AI agent harness. Supports switching Pi sessions directly from your phone to keep context on leash. Supports tasking Pi from shell (normal `cron` or `at`) inside the main context so you can follow up.
 
 ## Philosophy
 
@@ -10,11 +10,11 @@ A tiny self-hosted Telegram bot to talk to your Pi AI agent harness. Supports sw
 
 It is strictly **"One user. One chat. One Pi."** — there will never be multi-user support or group chats. Just a direct, private connection between you and your Pi agent, any way you configured that up. Full π. No checks or balances. Zero friction. Zero separation. _Absolute power!_ 💪
 
-You also get to run bash commands from Telegram like `!rm -rf /` 😅
+You also get to run bash commands from Matrix like `!rm -rf /` 😅
 
 ## Inject / automation
 
-There is no embedded cron, no scheduler — use Unix `cron`, `at`, or what you already have. `kklaw` watches an **inject directory** (`INJECT_DIR`). Any script can drop a text file into that directory, and `kklaw` will pick it up, delete it, and fire the contents as a prompt into the current Pi session. The response streams back to Telegram just like any other message.
+There is no embedded cron, no scheduler — use Unix `cron`, `at`, or what you already have. `kklaw` watches an **inject directory** (`INJECT_DIR`). Any script can drop a text file into that directory, and `kklaw` will pick it up, delete it, and fire the contents as a prompt into the current Pi session. The response streams back to Matrix just like any other message.
 
 This is the hook for automation. Some use cases for the brave and brilliant:
 
@@ -61,7 +61,7 @@ END
 
 ## Session switching
 
-Unlike Pi extensions (which run inside Pi and are locked to one session), `kklaw` lets you route between multiple Pi sessions from the same Telegram chat. This allows you to maintain focused contexts or keep different tasks (e.g., personal assistant vs. project work) cleanly separated.
+Unlike Pi extensions (which run inside Pi and are locked to one session), `kklaw` lets you route between multiple Pi sessions from the same Matrix chat. This allows you to maintain focused contexts or keep different tasks (e.g., personal assistant vs. project work) cleanly separated.
 
 For example, juggling multiple sessions:
 
@@ -75,11 +75,11 @@ For example, juggling multiple sessions:
   User: And in NM?
  Agent: 300 feet = 0.0494 NM (nautical miles).
   User: /delete                    ← nuke this session, it was just a calculator
-  User: /resume                    ← pick "evil plan" from the inline menu
+  User: /resume 2                  ← pick "evil plan" from the numbered list
 ── Session "evil plan" (resumed) ──
   User: Yes, proceed with the evil plan.
  Agent: Aye aye, sir! 🫡
-  User: /resume                    ← pick "groceries" from the inline menu
+  User: /resume 3                  ← pick "groceries" from the numbered list
 ── Session "groceries" (resumed) ──
   User: Also, add 2 kgs of garlic to the list.
  Agent: As you wish, my love. 💕
@@ -87,21 +87,32 @@ For example, juggling multiple sessions:
 
 ## Sending files
 
-There are three ways to send files in Telegram:
-
-1. Send _"as a photo"_ and `kklaw` will directly pass it to Pi (and also save to `UPLOAD_DIR` if set).
-
-   ("Photo" icon in the Telegram app, _"send in a quick way"_ in Telegram web.)
-
-2. Send any file (even images) _"as a document"_ and `kklaw` will save it to `UPLOAD_DIR` — the LLM is **not** auto-notified; send a follow-up text message referencing the saved file for Pi to read it. If `UPLOAD_DIR` is not set, documents are rejected.
-
-   ("Document" icon in the Telegram app, _"send without compression"_ in Telegram web).
-
-3. Send a _voice message_ and `kklaw` will save it to `UPLOAD_DIR` as `voice_<timestamp>.ogg`, then prompt Pi with `voice message from user: <full_path>` so an audio-capable model can read it itself. If `UPLOAD_DIR` is not set, voice messages are rejected.
+Attach a photo, file, voice message or video in your Matrix client. `kklaw` downloads it into `UPLOAD_DIR` (name sanitized, timestamp prefix) and tells Pi `file from user: <path>`, plus your caption if you wrote one. Pi reads the file with its own tools; photos are not passed to the model directly (XXX). Limit: 50 MB. If `UPLOAD_DIR` is unset, attachments are refused with a message.
 
 Use `!` to run a shell command — e.g. `!ls -l uploads/`. Your LLM sees the output on the next turn. Use `!!` with the same syntax to run a command without later injecting its output into the LLM context.
 
-There is no _kknlaw-embedded_ way for Pi to send files back on Telegram. But options abound: use `git` sync (see below), tell the LLM to build a tiny "send-me-file-on-telegram-with-curl" skill, :o send files to you via email, or to run `timeout 30 -- python -m http.server` with Tailscale...
+There is no _kklaw-embedded_ way for Pi to send files back to you (yet). But options abound: use `git` sync (see below), tell the LLM to build a tiny "send-me-file" skill, send files to you via email, or run `timeout 30 -- python -m http.server` with Tailscale...
+
+## Matrix setup
+
+`kklaw` is a plain Matrix client: it logs in as a **bot account** and talks to exactly one user in one direct room. No encryption (use an unencrypted private room/server; E2EE is not implemented).
+
+1. **Create the bot account** on your homeserver; `kklaw` never registers accounts. On Synapse, with shell access to the server:
+   ```bash
+   docker compose exec -it synapse register_new_matrix_user -c /data/homeserver.yaml --no-admin -u kklaw http://localhost:8008
+   ```
+   (needs a temporary `registration_shared_secret` in `homeserver.yaml`; remove it afterwards) — or use your homeserver's admin tooling.
+2. Put `MATRIX_HOMESERVER`, `MATRIX_USER`, `MATRIX_PASSWORD` and `MATRIX_ALLOWED_USER` (your own full user id, e.g. `@me:example.org`) in `.env`.
+3. Start `kklaw`. It creates a DM with you (or reuses the existing one) and sends an invite: accept it in your client. Inviting the bot yourself works too; the latest invite from you becomes the room. Everything from other users or other rooms is ignored.
+
+Notes:
+
+- **Login is cached.** Synapse rate-limits password logins per IP, so `kklaw` keeps its access token in `.matrix-token.json` (gitignored, mode 600) and only logs in again when the server rejects it. A crash/restart loop is therefore safe. Delete the file to force a fresh login.
+- **Streaming = edits.** Each streamed update is a message edit, which counts against the server's message rate limit. On Synapse a private bot server may want `rc_message: {per_second: 5, burst_count: 50}`.
+- **Commands.** There is no command menu in Matrix; `kklaw` just recognizes `/commands` in text. Element Web may ask "unknown command, send as message?" — typing `//new` sends a literal `/new` without the dialog. (Not verified against current Element versions.)
+- **Tables** are sent as aligned monospace blocks: mobile clients (Element X) don't render HTML tables.
+- **Long text** is split into several messages at about 12 KB (Matrix events are capped at 64 KiB; an edit carries the text three times, and CJK/emoji take 3-4 bytes per character).
+- **Raw HTML** in replies is shown literally (escaped), so `<b>` in prose stays visible.
 
 ## INSTALL
 
@@ -117,7 +128,7 @@ git clone https://github.com/kkovacs/kklaw
 cd kklaw
 
 # 4. Install deps and configure
-cp .env.example .env   # Set TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USER_ID and an LLM
+cp .env.example .env   # Set the MATRIX_* variables (see "Matrix setup" above) and an LLM key
 bun install
 
 # 5/a. Either run kklaw with bun:
@@ -156,12 +167,15 @@ Bun auto-loads `.env` from the project root (where `package.json` is), not from 
 
 | Variable | Purpose | Default |
 |----------|---------|---------|
-| `TELEGRAM_BOT_TOKEN` | grammy bot token | **required** |
-| `TELEGRAM_ALLOWED_USER_ID` | single Telegram user ID to accept | **required** |
+| `MATRIX_HOMESERVER` | homeserver base URL, e.g. `https://matrix.example.org` | **required** |
+| `MATRIX_USER` | bot account (localpart or full id); must already exist | **required** |
+| `MATRIX_PASSWORD` | bot account password | **required** |
+| `MATRIX_ALLOWED_USER` | the one user to talk to, full id (`@me:example.org`) | **required** |
+| `MATRIX_DEVICE_ID` | fixed device id, so restarts reuse one device | `kklaw` |
+| `UPLOAD_DIR` | where attachments you send are saved | — (uploads refused if unset) |
 | `..._API_KEY` | any [provider key](https://pi.dev/docs/latest/providers) works | — |
 | `PI_PATH` | path to pi binary (`~` expanded) | `pi` (in PATH) |
 | `INJECT_DIR` | directory watched for prompt files | `~/.pi/agent/injects/` |
-| `UPLOAD_DIR` | directory to save incoming photos/documents | — (disabled if unset) |
 | `PI_SESSION_DIR` | root dir for session `.jsonl` scan | `~/.pi/agent/sessions/` |
 
 ## Slash commands
@@ -169,11 +183,12 @@ Bun auto-loads `.env` from the project root (where `package.json` is), not from 
 | Command | What it does |
 |---------|--------------|
 | `/new` | Start a fresh session |
-| `/resume` | Browse and switch to a past session |
+| `/resume [n]` | List recent sessions as a numbered list; `/resume 3` switches to number 3 |
 | `/last` | Show last assistant message (useful after `/resume`) |
 | `/name <name>` | Name the current session |
 | `/delete` | Delete the current session and start fresh |
-| `/model [filter]` | List all available LLMs, or filter + pick one |
+| `/model [filter]` | List all available LLMs, or filter; `/model provider/id` switches |
+| `/think [level]` | List thinking levels, or set one |
 | `/status` | Show `kklaw` uptime, Pi pid, streaming state, queue |
 | `/session` | Show Pi session status and stats |
 | `/abort` | Abort the current agent turn (including tools) |
@@ -183,7 +198,7 @@ Bun auto-loads `.env` from the project root (where `package.json` is), not from 
 | `!command` | Run a shell command via Pi; output goes into LLM context |
 | `!!command` | Run a shell command via Pi; output stays out of LLM context |
 
-All other slash commands are passed down to Pi. (To use skills, extension commands, etc.) All errors are passed up to you on Telegram, and so are extension notifications.
+All other slash commands are passed down to Pi. (To use skills, extension commands, etc.) All errors are passed up to you on Matrix, and so are extension notifications.
 
 ## Software that pairs nicely with 💅`kklaw`
 

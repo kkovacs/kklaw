@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "bun:test";
-import { createRelay, escapeText } from "../relay";
+import { createRelay } from "../relay";
 
 describe("createRelay", () => {
   beforeEach(() => { vi.useFakeTimers(); });
@@ -73,43 +73,5 @@ describe("createRelay", () => {
     await relay.onDone();
     expect(logs.length).toBe(2);
     expect(logs[1]).toContain("final edit");
-  });
-
-  it("lets * _ ` through in text segments so Pi's markdown renders", async () => {
-    const edits: string[] = [];
-    const relay = createRelay({
-      edit: async (text) => edits.push(text),
-      debounceMs: 9999,
-    });
-
-    relay.onDelta("Use **bold** and *italic* and `code`");
-    await relay.onDone();
-
-    // `*`, `_`, `` ` `` pass through unescaped — Telegram renders them as formatting
-    expect(edits[0]).toBe("Use **bold** and *italic* and `code`");
-  });
-});
-
-describe("escapeText", () => {
-  it("escapes [, ], (, ), ~, #, +, -, =, |, {, }, ., !, \\", () => {
-    expect(escapeText("[test]")).toBe("\\[test\\]");
-    expect(escapeText("(parens)")).toBe("\\(parens\\)");
-    expect(escapeText("~strikethrough~")).toBe("\\~strikethrough\\~");
-    expect(escapeText("# heading")).toBe("\\# heading");
-    expect(escapeText("1+1=2")).toBe("1\\+1\\=2");
-    expect(escapeText("foo-bar")).toBe("foo\\-bar");
-    expect(escapeText("|pipe|")).toBe("\\|pipe\\|");
-    expect(escapeText("{brace}")).toBe("\\{brace\\}");
-    expect(escapeText(".")).toBe("\\.");
-    expect(escapeText("!")).toBe("\\!");
-    expect(escapeText("\\backslash")).toBe("\\\\backslash");
-  });
-
-  it("lets *, _, `, > through for Pi's markdown formatting", () => {
-    expect(escapeText("**bold**")).toBe("**bold**");
-    expect(escapeText("*italic*")).toBe("*italic*");
-    expect(escapeText("_alsoitalic_")).toBe("_alsoitalic_");
-    expect(escapeText("`code`")).toBe("`code`");
-    expect(escapeText("> blockquote")).toBe("> blockquote");
   });
 });

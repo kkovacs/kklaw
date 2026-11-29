@@ -1,172 +1,91 @@
-# kklaw — Telegram ↔ Pi RPC Gateway
+# kklaw — Matrix ↔ Pi RPC Gateway
 
-A bun project bridging Telegram and the Pi coding agent using grammy and Pi's RPC mode.
+A bun project bridging a Matrix room and the Pi coding agent using Pi's RPC mode. No dependencies besides bun itself.
 
 ## Architecture
 
 ```
-Telegram user ──HTTP──→ grammy bot ──JSONL stdin──→ pi --mode rpc
-                 ←──         bot ←──JSONL stdout──  pi
+Matrix user ──HTTPS──→ homeserver ←─/sync─ kklaw ──JSONL stdin──→ pi --mode rpc
+                                    ─send/edit→       ←──JSONL stdout──  pi
 ```
 
-Source files: `index.ts` (bot wiring + `Gateway` class), `telegram.ts` (API utils, file download, safe editor), `relay.ts` (debounced streaming + formatting), `pi-client.ts` (subprocess + JSONL + request/response correlation), `sessions.ts` (session scanning), `inject.ts` (file-based prompt injection).
+Source files: `index.ts` (`Gateway` class + startup wiring at the bottom), `matrix.ts` (Matrix client: login with token cache, `/sync` loop, send/edit/redact/react/typing, text splitting), `relay.ts` (debounced streaming), `pi-client.ts` (subprocess + JSONL + request/response correlation), `sessions.ts` (session scanning), `inject.ts` (file-based prompt injection).
+
+`Gateway` talks to the `ChatApi` interface from `matrix.ts` (`send`, `edit`, `del`, `typing`, `react`), so tests use a recording fake. Ids are strings: room ids and event ids; `""` means "none".
 
 ## Pipeline
 
-1. Telegram text/photo/document/voice → auth check (`TELEGRAM_ALLOWED_USER_ID`). Known slash commands intercepted by `bot.command()`; unknown ones pass through as prompts. `!command` triggers a `bash` RPC (not a Pi LLM prompt). Photos: largest by `file_size` picked, downloaded via Telegram `getFile`, base64-encoded as `image/jpeg`, and if `UPLOAD_DIR` is set also saved to disk with a timestamp-based name (e.g. `1747380800000.jpeg`) — a `📎 Saved: <code>&lt;full_path&gt;</code> — Sending to Pi…` reply confirms the save; otherwise `📤 Not saved (UPLOAD_DIR not set), directly sending to Pi…` is shown. Photos are auto-passed to Pi as `ImageContent[]` with the caption as prompt text. Documents: downloaded and saved to `UPLOAD_DIR` with original `file_name` preserved — the user gets a `📎 Saved: <code>&lt;full_path&gt;</code> — Pi can access it but was not notified.` reply. Documents are **never** auto-passed to the LLM; the user must send a follow-up text prompt referencing the saved file for Pi to read it. If `UPLOAD_DIR` is not set, document uploads are rejected with `❌ UPLOAD_DIR is not set. Cannot save document.`. Voice messages: downloaded and saved to `UPLOAD_DIR` as `voice_<timestamp>.ogg`; Pi is then prompted with `voice message from user: <full_path>` so an audio-capable model can read the file itself. If `UPLOAD_DIR` is not set, voice uploads are rejected with `❌ UPLOAD_DIR is not set. Cannot save voice message.`.
-2. If pi idle → `Gateway.startPiSession()` sends `{"type":"prompt"}` (with optional `images` for photos/documents) via `requestPi()` and awaits its preflight response. `disposition: "handled"` (an extension command such as `/undo` consumed it) or a failed response means no run started and no `agent_settled` will follow, so `piStreaming` is cleared right there (failures are shown as `❌ <error>`). Exception: when `startPiSession()` is called while a run is already going (the `steerPi()` fallback), it leaves that run's state (`piStreaming`, `currentChatId`, placeholder, tool messages) alone — the run's own `agent_settled` clears it. While working, "typing..." sent reactively on each incoming event (with cooldown, excluding `response`/`agent_end`/`agent_settled`).
-3. Pi's `message_start` (assistant role) → creates a new Telegram placeholder message + per-message `Relay`. `message_update`/`text_delta` → current relay accumulates → `createSafeEditor.edit()` debounced. `thinking_delta` is dropped.
-4. `message_end` → finalizes current relay. If no content produced (tool-call-only message), the placeholder is deleted. If an error arrived with no content, the placeholder is edited to show the error.
-5. On `agent_end` → safety-net finalization of any remaining relay, error surfacing fallback (guarded by `piErrorSent` flag), tool summary. `agent_end` closes only one low-level agent run — retries/recovery/steering may continue, so `piStreaming` stays true.
-6. On `agent_settled` (pi will not continue automatically) → `piStreaming = false`, reset run state. This is the true idle signal.
-7. If pi busy → message forwarded to the current run via the `steer` RPC (`Gateway.steerPi()`, with `images` when present), `👀` reaction added via `ctx.react()`. Unless the steer response says `disposition: "queued"`, the message is resent as a fresh `prompt`. Pi refuses to queue extension commands (`Extension command "/x" cannot be queued`), so mid-run they go this way and pi runs them immediately (e.g. `/undo` then notifies that it can't navigate while streaming).
-8. `extension_ui_request` with `method: "notify"` → sent to `currentChatId` (or `allowedUserId`) as `ℹ️`/`⚠️`/`❌ <message>` by `notifyType`. Other extension UI methods are ignored. Pi delivers it after the current turn's tool calls; the steering queue lives in the pi process (survives gateway restarts).
+1. `startSync()` long-polls `/sync`. The first batch only yields pending invites (old messages are dropped on purpose, like a restart should). Later batches call `onMessage`. The wiring accepts a message only if `Gateway.accepts(sender, room)`: sender is `MATRIX_ALLOWED_USER` and room is the home room. Edits (`m.replace`) are ignored; image/file/audio/video go to `Gateway.handleUpload()`: download via `MatrixClient.download()` (authenticated media endpoint, 50 MB cap) into `UPLOAD_DIR` as `<timestamp>-<sanitized name>`, then `routePrompt()` with `file from user: <path>` (+ caption). Newer clients put the caption in `body` and the name in `filename`; older ones only have `body` = name.
+2. Home room: an invite from the allowed user is joined and becomes the home room (latest wins). At startup with no invite, an existing 2-member room with that user is reused, else a DM is created and the user invited. Invites from anyone else are ignored.
+3. `Gateway.handleMessage()`: `/command` → `dispatchCommand()` if known (unknown ones fall through to pi as a prompt). `!command` / `!!command` → `bash` RPC (not a Pi LLM prompt). Otherwise, if pi idle → `startPiSession()` sends `{"type":"prompt"}` via `requestPi()` and awaits its preflight response. `disposition: "handled"` (an extension command such as `/undo` consumed it) or a failed response means no run started and no `agent_settled` will follow, so `piStreaming` is cleared right there (failures are shown as `❌ <error>`). Exception: when `startPiSession()` is called while a run is already going (the `steerPi()` fallback), it leaves that run's state alone — the run's own `agent_settled` clears it. While working, a typing notification is sent reactively on each event (4s cooldown, excluding `response`/`agent_end`/`agent_settled`).
+4. Pi's `message_start` (assistant role) → sends a `🤔 _Thinking…_` placeholder and creates a per-message `Relay`. `text_delta` → relay accumulates → `createEditor().edit()` debounced (`EDIT_DEBOUNCE_MS`, 1.5s) as an `m.replace` edit of the placeholder. `thinking_delta` is dropped.
+5. `message_end` → finalizes the relay. If no content was produced (tool-call-only message), the placeholder is redacted. If an error arrived with no content, the placeholder is edited to show the error.
+6. `agent_end` → safety-net finalization, error fallback (guarded by `piErrorSent`), tool summary. It closes only one low-level run — retries/recovery/steering may continue, so `piStreaming` stays true.
+7. `agent_settled` (pi will not continue automatically) → `piStreaming = false`, reset run state. This is the true idle signal.
+8. If pi busy → message forwarded via the `steer` RPC (`steerPi()`) and a 👀 reaction is added. Unless the steer response says `disposition: "queued"`, the message is resent as a fresh `prompt`. Pi refuses to queue extension commands, so mid-run they go this way.
+9. `extension_ui_request` with `method: "notify"` → sent to `currentChatId` (or the home room) as `ℹ️`/`⚠️`/`❌ <message>`. Other methods are ignored.
 
-### Telegram allowed reaction emoji
-
-`ctx.react()` uses `setMessageReaction` which only supports a fixed set of emoji (custom emoji require a premium subscription). The full list is defined in `@grammyjs/types` (`node_modules/@grammyjs/types/message.d.ts`, `ReactionTypeEmoji.emoji` union type).
-
-| Emoji | Name |
-|-------|------|
-| 👍 | +1 |
-| 👎 | -1 |
-| ❤ | heart |
-| 🔥 | fire |
-| 🥰 | smiling with hearts |
-| 👏 | clap |
-| 😁 | grin |
-| 🤔 | thinking |
-| 🤯 | exploding head |
-| 😱 | scream |
-| 🤬 | cursing |
-| 😢 | crying |
-| 🎉 | party |
-| 🤩 | star-struck |
-| 🤮 | vomiting |
-| 💩 | poop |
-| 🙏 | pray |
-| 👌 | ok |
-| 🕊 | dove |
-| 🤡 | clown |
-| 🥱 | yawn |
-| 🥴 | woozy |
-| 😍 | heart eyes |
-| 🐳 | whale |
-| ❤‍🔥 | heart on fire |
-| 🌚 | new moon face |
-| 🌭 | hot dog |
-| 💯 | 100 |
-| 🤣 | rofl |
-| ⚡ | lightning |
-| 🍌 | banana |
-| 🏆 | trophy |
-| 💔 | broken heart |
-| 🤨 | raised eyebrow |
-| 😐 | neutral |
-| 🍓 | strawberry |
-| 🍾 | champagne |
-| 💋 | kiss |
-| 🖕 | middle finger |
-| 😈 | smiling devil |
-| 😴 | sleeping |
-| 😭 | sobbing |
-| 🤓 | nerd |
-| 👻 | ghost |
-| 👨‍💻 | technologist |
-| 👀 | eyes |
-| 🎃 | pumpkin |
-| 🙈 | see-no-evil |
-| 😇 | angel |
-| 😨 | fearful |
-| 🤝 | handshake |
-| ✍ | writing |
-| 🤗 | hugging |
-| 🫡 | salute |
-| 🎅 | santa |
-| 🎄 | christmas tree |
-| ☃ | snowman |
-| 💅 | nail polish |
-| 🤪 | zany |
-| 🗿 | moai |
-| 🆒 | cool |
-| 💘 | heart with arrow |
-| 🙉 | hear-no-evil |
-| 🦄 | unicorn |
-| 😘 | blowing kiss |
-| 💊 | pill |
-| 🙊 | speak-no-evil |
-| 😎 | sunglasses |
-| 👾 | alien |
-| 🤷‍♂ | man shrug |
-| 🤷 | shrug |
-| 🤷‍♀ | woman shrug |
-| 😡 | pouting |
-
-Source: `node_modules/@grammyjs/types/message.d.ts` — `ReactionTypeEmoji.emoji` union type. This is the upstream source of truth; it mirrors [Telegram Bot API's `ReactionTypeEmoji`](https://core.telegram.org/bots/api#reactiontypeemoji). If a `REACTION_INVALID` error occurs, check this list against the current version of `@grammyjs/types`.
-
-
-
-External tool writes a file to the inject dir → `InjectWatcher.scan()` detects, reads, deletes it → `Gateway.injectPrompt()` → same pipeline as step 2 above. Responses stream to `currentChatId` (or fall back to `allowedUserId`).
+External tool writes a file to the inject dir → `InjectWatcher.scan()` detects, reads, deletes it → `Gateway.injectPrompt()` → same pipeline as step 3. Responses go to `currentChatId` (or the home room).
 
 ## Slash commands
 
-Every pi command goes through `Gateway.requestPi(cmd)`, which awaits the matching response (see "Request/response correlation" below). Each slash command is a `Gateway.cmd*()` method (`cmdNew`, `cmdDelete`, `cmdSession`, `cmdThinkingLevels`, …) that awaits its response(s) and replies to the chat it was called from; pi errors are shown as `❌ …`. The `bot.command()` wiring fires these methods with `void` and never awaits pi: grammy handles updates one at a time, so awaiting a slow command (e.g. `/compact`) would block `/abort`. All commands (except `/start`) require auth via `bot.filter()`.
+There is no command menu in Matrix; `dispatchCommand()` recognizes the text. Each command is a `Gateway.cmd*()` method that awaits its pi response and replies to the room; they are fired with `void` so a slow one (e.g. `/compact`) never delays `/abort`. Element Web intercepts unknown `/commands`: `//new` sends a literal `/new` (unverified).
 
-Every `get_state` response (`Gateway.cmdState()`, also run at startup and after `/new`, `/delete`, `/resume`) stores `sessionId` in `Gateway.currentSessionId`. This means commands like `/delete` can use the stored ID directly without a roundtrip. `resetSession()` clears `currentSessionId`.
-
-| Telegram command | RPC command | Response |
-|------------------|-------------|----------|
+| Command | RPC command | Response |
+|---------|-------------|----------|
 | `/new` | `new_session` → `get_state` | cancels relay + resets state; shows new session status |
-| `/abort` | `clear_queue` + `abort` | cancels relay, clears streaming state; replies "🛑 Aborted." once the `clear_queue` response lands, prepending `Cleared N queued messages.` when pi had steer/follow-up entries queued (plain reply on response error or 1500ms timeout) |
+| `/abort` | `clear_queue` + `abort` | cancels relay; replies "🛑 Aborted." (+ cleared count; plain after 1500ms if `clear_queue` is slow) |
 | `/abort_bash` | `abort_bash` | replies "🛑 Bash aborted." |
-| `/session` | `get_state` + `get_session_stats` | `showStatus()` + `showStats()` — two `<pre>` HTML messages |
-| `/last` | `get_last_assistant_text` | `showLastMessage()` with MarkdownV2 escaping |
-| `/status` | (none) | `showDaemonStatus()` — uptime, Pi pid, streaming state |
-| `/resume` | (none; filesystem scan) → button → `switch_session` → `get_state` | scans session dir for recent `.jsonl` files, shows inline keyboard; button click fires `switch_session` RPC → `get_state` to show new session status |
-| `/name <name>` | `set_session_name` | sets display name on current session, replies "✏️ Named." once pi accepts; `/name` alone shows usage |
-| `/model [filter]` | `get_available_models` | no filter → `<pre>` list; filter → inline keyboard buttons firing `set_model` RPC; the button message is edited to `✅ Model: …` (or the error) once pi responds |
-| `/think [level]` | `get_available_thinking_levels` (list) / `set_thinking_level` (set) | no args → `<pre>` list + inline keyboard buttons firing `set_thinking_level`; with level → sets it and acks with the requested level (the set response carries no data echo) |
-| `/compact [focus]` | `compact` (with optional `customInstructions`) | `showCompact()` on success (renders `tokensBefore` + heuristic `estimatedTokensAfter`); `❌ Compaction failed: …` on error |
-| `/delete` | `new_session` → `get_state` | uses stored `currentSessionId` to unlink session file, resets, shows new session status |
-| `/quit` | (none) | replies "Bye" then `process.exit(0)` |
-| `!command` / `!!command` | `bash` | runs command via Pi bash RPC, returns output in `<pre>` chunks to the sending chat (`Gateway.runBash()`). `!!` sets `excludeFromContext: true` (output not added to context) |
+| `/session` | `get_state` + `get_session_stats` | status + stats, preformatted |
+| `/last` | `get_last_assistant_text` | last assistant text as Markdown |
+| `/status` | (none) | uptime, Pi pid, streaming state |
+| `/resume [n]` | (filesystem scan) → `switch_session` → `get_state` | no arg: numbered list of recent `.jsonl` sessions; `n`: switch to that entry of the last list (scans first if there is none, e.g. after a restart) |
+| `/name <name>` | `set_session_name` | "✏️ Named." |
+| `/model [x]` | `get_available_models` (+ `set_model`) | no arg: list; filter: matches; exact `provider/id`: switch |
+| `/think [level]` | `get_available_thinking_levels` / `set_thinking_level` | no arg: list; level: set |
+| `/compact [focus]` | `compact` | tokens before / estimated after |
+| `/delete` | `new_session` → `get_state` | unlinks the stored session file, starts a new one |
+| `/quit` | (none) | replies, then `process.exit(0)` |
+| `!command` / `!!command` | `bash` | output in a preformatted message; `!!` sets `excludeFromContext` |
+
+Every `get_state` response stores `sessionId` in `Gateway.currentSessionId`, so `/delete` needs no roundtrip.
 
 ## Key design decisions
 
-- **Gateway class** accepts injectable `TelegramApi` and download/delete functions — testable with mocks.
+- **No Matrix SDK**: `matrix.ts` is ~250 lines of `fetch`. The SDKs pull in far more than a one-room bot needs. Unencrypted rooms only (XXX: no E2EE).
+- **Login is cached** in `.matrix-token.json` (keyed by homeserver+user+device; validated with `whoami`): Synapse rate-limits password logins per IP, so a restart loop would lock the bot out. Fixed `device_id` keeps one device. Accounts are created by the server admin; kklaw never registers.
+- **One user, one room**: `accepts()` is the whole access control. No reply to strangers (silent), invites from others ignored.
+- **Bot messages need `formatted_body`**: Element does not render Markdown in incoming messages. Pi's Markdown goes through `Bun.markdown.html`; command output uses `<pre>` (`fmt: "md" | "pre"`).
+- **Uploads are "save and tell pi the path"**: one code path for photos, files, voice, video. Pi opens the file itself, so no base64 `ImageContent` (XXX if a model can't view images from a path). Filenames are user-controlled: `basename` + `[\w.-]` whitelist (no spaces, the path goes into a prompt) keep them inside `UPLOAD_DIR`. Only unencrypted rooms (`content.url`); no outbound (Pi → user) files yet.
+- **Raw HTML in pi's prose is escaped** (`noHtmlBlocks`/`noHtmlSpans`): "use the `<b>` tag" must show literally, not render or vanish.
+- **Tables**: Markdown tables are rewritten to aligned code blocks by `tablesToCode()` before rendering, because mobile clients ignore HTML `<table>`. Desktop loses real tables; mobile is the main client.
+- **Text limit** is in bytes: events are capped at 64 KiB and an edit carries the text three times (`formatted_body`, `new_content.body`, `new_content.formatted_body`), so `MAX_BYTES` is 12000 UTF-8 bytes (CJK is 3 bytes/char, emoji 4). `send()` splits longer text; while streaming, the editor shows the cut text and sends the rest as follow-up messages on the final edit (XXX: a split can cut a code fence in half; text full of `<>&` grows when HTML-escaped).
+- **Edits are real events**: they count against the homeserver's message rate limit and clutter history, hence the 1.5s debounce. `matrix.ts` retries 429 honoring `retry_after_ms`.
 - **JSONL framer** is custom: Node's `readline` splits on `U+2028`/`U+2029` which are valid in JSON strings. Custom `\n`-only splitter with `\r` strip.
 - **Request/response correlation**: `PiClient.request(cmd)` adds a fresh `id` (`r1`, `r2`, …); pi echoes it on the response. A `type: "response"` line with a pending id resolves that request and is not passed to `onEvent` (other events may carry the same id, e.g. `bash_execution_update`, and still go to `onEvent`). Resolution runs on the same queue as event handling, so a caller resumes only after earlier events were handled — which also means `handlePiEvent` must never await `requestPi()` (deadlock). Requests never reject: pi exit/spawn error resolves every pending request with `success: false`. No default timeout; `/abort` races `clear_queue` against 1500ms itself.
-- **Debounced streaming**: buffer accumulates deltas, `editMessageText` fires on a timer, final edit on `message_end`. New `Relay` created per assistant `message_start`; each Pi message maps to one Telegram message.
-- **Reactive typing indicator**: `sendChatAction("typing")` fires on each incoming work event (with cooldown). No `setInterval`. Events like `response`/`agent_end`/`agent_settled` don't trigger it.
-- **Idle detection**: `piStreaming` is cleared only on `agent_settled`, not `agent_end` — post-agent_end events (retries, compaction, steered turns) still route to the active chat.
-- **`/think` mirrors `/model`**: same no-args list + inline-keyboard / arg-set split.
-- **Mid-run forwarding via steer**: `steerPi()` awaits the steer response and resends the message as a fresh `prompt` run when the steer is rejected (e.g. sent right at `agent_end` — the agent_end→agent_settled race, or an extension command pi won't queue) or consumed with `disposition: "handled"` without starting work. `disposition: "queued"` needs no action. XXX: a message steered while a prompt is still in preflight stays queued in pi if that prompt then turns out `handled`.
+- **Idle detection**: `piStreaming` is cleared only on `agent_settled`, not `agent_end` — post-agent_end events (retries, compaction, steered turns) still route to the active room.
+- **Mid-run forwarding via steer**: `steerPi()` awaits the steer response and resends the message as a fresh `prompt` when the steer is rejected (agent_end→agent_settled race, or an extension command pi won't queue) or consumed with `disposition: "handled"`. XXX: a message steered while a prompt is still in preflight stays queued in pi if that prompt then turns out `handled`.
   Queued steers/follow-ups live in the pi process; `/abort` drains them with `clear_queue` sent *before* `abort` (abort alone continues the run with queued messages still in the session).
-- **createSafeEditor** handles three error classes: `MESSAGE_TOO_LONG` (rollback + chunk-send), parse errors during streaming (skip, retry later), parse errors on final (plain text fallback).
-- **MarkdownV2 escape**: relaxed escape — `*` `_` `` ` `` pass through for Pi's formatting; all other reserved chars (`[`, `(`, `~`, `>`, `#`, `+`, `-`, `=`, `|`, `{`, `}`, `.`, `!`, `\`) escaped.
-- **Response routing**: each command method replies to its own `chatId` (no shared routing state). Streaming output goes to `currentChatId` (set by `startPiSession()`, cleared on `agent_settled`).
+- **Reactive typing indicator**: `typing` fires on each incoming work event (4s cooldown). No `setInterval`.
 - **Pi restart on crash**: `exit`/`error` handler spawns a new pi process after a little delay.
-- **Error bubbling**: Pi errors that produce no stream content surface to the Telegram user by editing the placeholder message. If no placeholder was created (model rejects before any assistant `message_start`), the error is sent as a new `sendMessage`. `piErrorSent` flag prevents double-surfacing across `message_end` + `agent_end`.
-- **Verbosity**: `-v` = key events/states + error context, `-vv` = + `requestPi` raw + telegram msg summary (`{userId, chatId, text/caption}` — NOT full `ctx.msg`), `-vvv` = + full event JSON + raw stdout lines. Pi errors always logged to stderr regardless. Note: `-vvv` does not log the full Telegram `ctx.msg` object — it only logs selected fields (userId, chatId, text/caption).
-- **Tool arg preview**: per-tool status message shows a short arg preview — `path` for `read`/`write`/`edit`, first line of `command` for `bash`, first non-comment line of `code` for `codemode` (skips the `//!...` options line). Unknown tools fall back to the generic `🔧 <tool>...` message. Nested tool calls (e.g. tools invoked from a codemode script, `toolCallId` = `<parentId>/<n>`, `parentToolCallId` set) each send their own message — XXX: flood risk if a script batches many calls.
-- **drop_pending_updates: true** — avoids stale Telegram messages on restart.
-- **Command registration via `setMyCommands`** — clears stale chat-scoped commands on startup, registers global commands so they appear in `/` autocomplete.
-- **grammy handler ordering**: `bot.command()` handlers must be registered before `bot.on("message:text")` catch-all.
+- **Error bubbling**: Pi errors with no stream content surface by editing the placeholder (or a new message if there is none). `piErrorSent` prevents double-surfacing across `message_end` + `agent_end`.
+- **Verbosity**: `-v` = key events/states + error context, `-vv` = + `requestPi` raw + message summaries, `-vvv` = + full event JSON + raw stdout lines. Pi errors always go to stderr.
+- **Tool arg preview**: per-tool status message shows a short arg preview — `path` for `read`/`write`/`edit`, first line of `command` for `bash`, first non-comment line of `code` for `codemode`. Nested tool calls each send their own message — XXX: flood risk if a script batches many calls.
 
 ## Known gaps (marked `XXX` in code)
 
-- Extension UI dialogs (`select`, `confirm`, `input`, `editor`) and `setStatus`/`setWidget`/`setTitle`/`set_editor_text` not forwarded to user (only `notify` is)
-- Unauthorized users are silently ignored (no rejection reply)
-- `/resume` shows limited results; no pagination
-- Photo media group debouncing not implemented
-- Photo download has no size limit check
-- Stickers not handled
+- Photos are not passed to the model as `ImageContent`; no files from Pi back to the user
+- No E2EE
+- Extension UI dialogs (`select`, `confirm`, `input`, `editor`) and `setStatus`/`setWidget`/`setTitle`/`set_editor_text` not forwarded (only `notify` is)
+- Unauthorized senders are silently ignored (no rejection reply)
+- `/resume` shows the 12 most recent sessions; no pagination
+- Code fences can be cut by the text split
 
 ## Pi/provider gotcha
 
 Pi stores assistant `thinking` blocks with `thinkingSignature: "reasoning"` in session history. Providers using `openai-completions` API may reject those `reasoning` fields as extra inputs, producing `400 Error from provider`. The gateway surfaces this error to the user instead of leaving a frozen placeholder. A `/new` session clears the history as a workaround.
 
-Some providers return transient `400` errors for image prompts even when their model listing says `images: yes` (observed with Xiaomi `mimo-v2.5` via opencode-go: `400 Error from provider (Xiaomi): Param Incorrect`). The error consumes 0 tokens (request rejected before processing). Retrying the same image succeeds — identical payload, identical model. Having `UPLOAD_DIR` set allows the LLM to re-read the saved file directly without another Telegram API roundtrip.
+Some providers return transient `400` errors for image prompts even when their model listing says `images: yes`. The error consumes 0 tokens; retrying the same payload succeeds.
 
 ## Pi RPC types used
 
@@ -191,13 +110,18 @@ Bun auto-loads `.env` from the project root (the directory containing `package.j
 
 | Variable | Purpose | Default |
 |----------|---------|---------|
-| `TELEGRAM_BOT_TOKEN` | grammy bot token | **required** |
-| `TELEGRAM_ALLOWED_USER_ID` | single Telegram user ID to accept | — |
-| `OPENCODE_API_KEY` | passed to pi subprocess via inherited env | — |
+| `MATRIX_HOMESERVER` | homeserver base URL | **required** |
+| `MATRIX_USER` | bot account, must already exist | **required** |
+| `MATRIX_PASSWORD` | bot account password | **required** |
+| `MATRIX_ALLOWED_USER` | the one user to talk to, full id (`@me:example.org`) | **required** |
+| `MATRIX_DEVICE_ID` | fixed device id | `kklaw` |
+| `OPENROUTER_API_KEY` etc. | provider keys, inherited by the pi subprocess | — |
 | `PI_PATH` | path to pi binary (`~` expanded) | `pi` (in PATH) |
 | `PI_SESSION_DIR` | root dir for session `.jsonl` scan | `~/.pi/agent/sessions/` |
 | `INJECT_DIR` | directory watched for prompt files | `~/.pi/agent/injects/` |
-| `UPLOAD_DIR` | directory to save incoming photos/documents | — (disabled if unset) |
+| `UPLOAD_DIR` | where attachments from the user are saved | — (uploads refused if unset) |
+
+Runtime state: `.matrix-token.json` (cached access token, gitignored).
 
 All args except kklaw's own `-v`/`-vv`/`-vvv` are passed to pi (`spawnPi()`); a `--` is optional and dropped (bun strips a `--` right after the script name anyway):
 
@@ -208,10 +132,11 @@ bun run index.ts -v --provider opencode-go --model minimax-m2.5 --no-session -e 
 ## Commands
 
 ```bash
-bun install        # install dependencies
+bun install        # install dev dependencies (types only; nothing at runtime)
 bun run index.ts   # start the gateway
-bun test           # run tests
+bun test           # run tests (no network: Matrix is a stubbed fetch, pi is fake)
 ```
+
 ## Guidelines for working with the User:
 
 - User prefers clean, minimalist solutions and small, precise code changes (C/bash background).

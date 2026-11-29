@@ -1,15 +1,9 @@
-// relay.ts — debounced streaming relay for Telegram message edits
+// relay.ts — debounced streaming relay for chat message edits
 
 export interface Relay {
   onDelta(text: string): void;
   onDone(): Promise<boolean>;
   cancel(): void;
-}
-
-const MDV2_ESCAPE_TEXT = /([[\]()~#+\-=|{}.!\\])/g;
-
-export function escapeText(s: string): string {
-  return s.replace(MDV2_ESCAPE_TEXT, '\\$1');
 }
 
 export function createRelay(opts: {

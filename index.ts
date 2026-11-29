@@ -1,26 +1,28 @@
-import { Bot, InlineKeyboard } from "grammy";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { mkdir, unlink, writeFile } from "node:fs/promises";
-import { createRelay, escapeText, type Relay } from "./relay";
+import { createRelay, type Relay } from "./relay";
 import { createPiClient, type PiClient, type PiResponse } from "./pi-client";
 import { scanSessions, formatSessionDate, type SessionInfo } from "./sessions";
-import { createSafeEditor, htmlEscape, splitTelegramText, downloadTelegramFile, isParseError, type TelegramApi, type MessageContext, type PhotoMessageContext, type DocumentMessageContext, type VoiceMessageContext } from "./telegram";
+import { MatrixClient, splitText, type ChatApi } from "./matrix";
 import { InjectWatcher } from "./inject";
 
 // ============================================================
 // Config (loaded from .env by Bun auto)
 // ============================================================
 
-const TOKEN = process.env.TELEGRAM_BOT_TOKEN ?? "";
 const PI_PATH = (process.env.PI_PATH ?? "pi").replace(/^~/, homedir());
 const SESSION_DIR = (process.env.PI_SESSION_DIR ?? join(homedir(), ".pi", "agent", "sessions")).replace(/^~/, homedir());
 const INJECT_DIR = (process.env.INJECT_DIR ?? join(homedir(), ".pi", "agent", "injects")).replace(/^~/, homedir());
+
+// Where attachments from the user are saved (unset = uploads are refused).
+// A function, not a constant, so tests can point it at a temp dir.
 function uploadDir(): string | null {
   return (process.env.UPLOAD_DIR ?? "").replace(/^~/, homedir()) || null;
 }
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // Synapse's default upload limit
 
-// Verbosity: -v = key events, -vv = + requestPi raw + telegram msg summaries, -vvv = + full JSON + raw pi lines
+// Verbosity: -v = key events, -vv = + requestPi raw + message summaries, -vvv = + full JSON + raw pi lines
 const verbosity = process.argv.includes("-vvv") ? 3 : process.argv.includes("-vv") ? 2 : process.argv.includes("-v") ? 1 : 0;
 const STREAMING_EVENTS = new Set(["message_update", "message_start", "message_end", "turn_start", "turn_end"]);
 let streamingDots = 0;
@@ -41,7 +43,9 @@ function streamingTick(): void {
   process.stderr.write(".");
 }
 
-const allowedUserId = parseInt(process.env.TELEGRAM_ALLOWED_USER_ID ?? "", 10);
+// Matrix edits are real events (each one counts against the server's rate limit
+// and shows in clients' history), so stream slower than Telegram did.
+const EDIT_DEBOUNCE_MS = 1500;
 
 // ============================================================
 // Pi protocol types
@@ -66,23 +70,6 @@ interface PiEvent {
   toolName?: string;
   toolCallId?: string;
   args?: Record<string, unknown>;
-}
-
-interface ImageContent {
-  type: "image";
-  data: string;
-  mimeType: string;
-}
-
-export function extFromMime(mimeType: string): string {
-  const slash = mimeType.indexOf("/");
-  if (slash === -1) return ".bin";
-  const sub = mimeType.slice(slash + 1);
-  const overrides: Record<string, string> = {
-    "svg+xml": ".svg",
-    "octet-stream": ".bin",
-  };
-  return overrides[sub] ?? `.${sub}`;
 }
 
 interface ModelInfo {
@@ -122,6 +109,20 @@ function toolArgPreview(toolName: string, args: Record<string, unknown> | undefi
   return null;
 }
 
+// Streaming editor for one assistant message: edits the placeholder event in
+// place. Text longer than one event allows is shown cut during streaming, and
+// split into follow-up messages on the final edit. XXX: a split can cut a
+// Markdown code fence in half.
+function createEditor(api: ChatApi, roomId: string, firstId: string) {
+  return {
+    async edit(full: string, isFinal?: boolean): Promise<void> {
+      const [head, ...rest] = splitText(full);
+      await api.edit(roomId, firstId, rest.length && !isFinal ? head + " …" : head!, "md");
+      if (isFinal) for (const chunk of rest) await api.send(roomId, chunk, "md");
+    },
+  };
+}
+
 // ============================================================
 // Gateway: all mutable state + business logic
 // ============================================================
@@ -130,41 +131,24 @@ export class Gateway {
   piClient: PiClient | null = null;
   piStreaming = false;
   currentRelay: Relay | null = null;
-  currentChatId: number | string = 0;
-  currentPlaceholderMessageId: number = 0;
-  toolMessages: Map<string, { msgId: number; startText: string }> = new Map();
+  currentChatId = "";           // room id of the running prompt, "" when idle
+  currentPlaceholderMessageId = ""; // event id, "" when none
+  toolMessages: Map<string, { msgId: string; startText: string }> = new Map();
   lastPiError?: string;
   piErrorSent = false;
   turnToolCounts: Map<string, number> = new Map();
   lastTypingSent = 0;
   currentSessionId: string | null = null;
   sessionPicker: Map<string, SessionInfo> = new Map();
-  allowedUserId: number;
-  api: TelegramApi;
-  botToken: string;
-  downloadFile = (fileId: string) => downloadTelegramFile(this.api, this.botToken, fileId);
+  allowedUser: string;
+  homeRoom = ""; // the one room we talk in; set by the wiring at the bottom
+  api: ChatApi;
   deleteFile: (path: string) => Promise<void> = unlink;
   startedAt = new Date();
 
-  constructor(options: { allowedUserId: number; api: TelegramApi; botToken?: string }) {
-    this.allowedUserId = options.allowedUserId;
+  constructor(options: { allowedUser: string; api: ChatApi }) {
+    this.allowedUser = options.allowedUser;
     this.api = options.api;
-    this.botToken = options.botToken ?? "";
-  }
-
-  async saveUpload(buffer: Buffer, mimeType: string, filename?: string): Promise<string | null> {
-    const dir = uploadDir();
-    if (!dir) return null;
-    const ext = extFromMime(mimeType);
-    const name = filename ?? `${Date.now()}${ext}`;
-    const target = join(dir, name);
-    try {
-      await writeFile(target, buffer);
-      return target;
-    } catch (err) {
-      console.error(`[upload] failed to write ${target}: ${err instanceof Error ? err.message : String(err)}`);
-      return null;
-    }
   }
 
   // Called by pi-client for every event, in order. Must never await
@@ -215,20 +199,21 @@ export class Gateway {
           await this.currentRelay.onDone();
           this.currentRelay = null;
         }
-        let placeholder: { message_id: number };
+        let placeholderId: string;
         try {
-          placeholder = await this.api.sendMessage(this.currentChatId, "🤔 _Thinking…_", { parse_mode: "MarkdownV2" });
+          placeholderId = await this.api.send(this.currentChatId, "🤔 _Thinking…_", "md");
         } catch (err) {
-          console.error(`[telegram] failed to send message (chat=${this.currentChatId}): ${err instanceof Error ? err.message : String(err)}`);
+          console.error(`[matrix] failed to send message (room=${this.currentChatId}): ${err instanceof Error ? err.message : String(err)}`);
           return;
         }
-        this.currentPlaceholderMessageId = placeholder.message_id;
-        const editor = createSafeEditor(this.api, this.currentChatId, this.currentPlaceholderMessageId, (msg) => dbg(1, msg));
+        this.currentPlaceholderMessageId = placeholderId;
+        const editor = createEditor(this.api, this.currentChatId, placeholderId);
         this.currentRelay = createRelay({
           edit: (buf, isFinal) =>
             editor.edit(buf, isFinal).catch((err: Error) =>
-              console.error(`[telegram] edit failed: ${err.message}`),
+              console.error(`[matrix] edit failed: ${err.message}`),
             ),
+          debounceMs: EDIT_DEBOUNCE_MS,
           log: (msg) => dbg(1, msg),
         });
       }
@@ -247,24 +232,10 @@ export class Gateway {
       if (this.currentRelay) {
         const hadContent = await this.currentRelay.onDone();
         if (!hadContent && this.lastPiError && this.currentChatId && !this.piErrorSent) {
-          try {
-            if (this.currentPlaceholderMessageId) {
-              await this.api.editMessageText(
-                this.currentChatId,
-                this.currentPlaceholderMessageId,
-                `❌ Error: ${this.lastPiError}`,
-              );
-            } else {
-              const sent = await this.api.sendMessage(this.currentChatId, `❌ Error: ${this.lastPiError}`);
-              this.currentPlaceholderMessageId = sent.message_id;
-            }
-            this.piErrorSent = true;
-          } catch (err) {
-            console.error(`[telegram] error message failed: ${err instanceof Error ? err.message : String(err)}`);
-          }
+          await this.surfaceError(this.currentChatId, this.lastPiError);
         } else if (!hadContent && this.currentChatId && this.currentPlaceholderMessageId) {
-          this.api.deleteMessage?.(this.currentChatId, this.currentPlaceholderMessageId)?.catch((err: Error) => {
-            dbg(1, `[telegram] delete stale placeholder failed: ${err.message}`);
+          this.api.del(this.currentChatId, this.currentPlaceholderMessageId).catch((err: Error) => {
+            dbg(1, `[matrix] delete stale placeholder failed: ${err.message}`);
           });
         }
         this.currentRelay = null;
@@ -292,33 +263,19 @@ export class Gateway {
         dbg(1, `agent ended with error but content was produced: ${this.lastPiError}`);
       }
       if (!hadContent && this.lastPiError && this.currentChatId && !this.piErrorSent) {
-        try {
-          if (this.currentPlaceholderMessageId) {
-            await this.api.editMessageText(
-              this.currentChatId,
-              this.currentPlaceholderMessageId,
-              `❌ Error: ${this.lastPiError}`,
-            );
-          } else {
-            const sent = await this.api.sendMessage(this.currentChatId, `❌ Error: ${this.lastPiError}`);
-            this.currentPlaceholderMessageId = sent.message_id;
-          }
-          this.piErrorSent = true;
-        } catch (err) {
-          console.error(`[telegram] error message failed: ${err instanceof Error ? err.message : String(err)}`);
-        }
+        await this.surfaceError(this.currentChatId, this.lastPiError);
       }
 
       if (this.turnToolCounts.size > 0 && this.currentChatId) {
         const entries = [...this.turnToolCounts.entries()];
         entries.sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
         const total = entries.reduce((s, [, c]) => s + c, 0);
-        const parts = entries.map(([n, c]) => c > 1 ? `${n} \u00d7${c}` : n);
-        const text = `\uD83D\uDD27 ${total} tools used: ${parts.join(', ')}`;
+        const parts = entries.map(([n, c]) => c > 1 ? `${n} ×${c}` : n);
+        const text = `🔧 ${total} tools used: ${parts.join(', ')}`;
         this.turnToolCounts.clear();
-        this.api.sendMessage(this.currentChatId, text)
+        this.api.send(this.currentChatId, text)
           .catch((err) => {
-            console.error(`[telegram] tool summary send failed: ${err instanceof Error ? err.message : String(err)}`);
+            console.error(`[matrix] tool summary send failed: ${err instanceof Error ? err.message : String(err)}`);
           });
       }
 
@@ -331,8 +288,8 @@ export class Gateway {
     if (type === "agent_settled") {
       dbg(1, `agent_settled`);
       this.piStreaming = false;
-      this.currentChatId = 0;
-      this.currentPlaceholderMessageId = 0;
+      this.currentChatId = "";
+      this.currentPlaceholderMessageId = "";
       return;
     }
 
@@ -343,15 +300,12 @@ export class Gateway {
         this.turnToolCounts.set(toolName, (this.turnToolCounts.get(toolName) ?? 0) + 1);
         if (this.currentChatId) {
           const preview = toolArgPreview(toolName, args as Record<string, unknown> | undefined);
-          const tn = htmlEscape(toolName);
-          const text = preview
-            ? `🔧 <code>${tn}</code> ${preview}`
-            : `🔧 <code>${tn}</code>...`;
+          const text = preview ? `🔧 ${toolName} ${preview}` : `🔧 ${toolName}...`;
           try {
-            const sent = await this.api.sendMessage(this.currentChatId, text, { parse_mode: "HTML" });
-            if (toolCallId) this.toolMessages.set(toolCallId, { msgId: sent.message_id, startText: text });
+            const id = await this.api.send(this.currentChatId, text);
+            if (toolCallId) this.toolMessages.set(toolCallId, { msgId: id, startText: text });
           } catch (err) {
-            dbg(1, `[telegram] send tool start failed: ${err instanceof Error ? err.message : String(err)}`);
+            dbg(1, `[matrix] send tool start failed: ${err instanceof Error ? err.message : String(err)}`);
           }
         }
       }
@@ -364,14 +318,10 @@ export class Gateway {
       if (toolName && typeof toolName === 'string' && this.currentChatId) {
         const entry = toolCallId ? this.toolMessages.get(toolCallId) : undefined;
         if (entry) {
-          this.api.editMessageText(
-            this.currentChatId,
-            entry.msgId,
-            entry.startText.replace("🔧", "✅"),
-            { parse_mode: "HTML" },
-          ).catch((err: Error) => {
-            dbg(1, `[telegram] edit tool end failed: ${err.message}`);
-          });
+          this.api.edit(this.currentChatId, entry.msgId, entry.startText.replace("🔧", "✅"))
+            .catch((err: Error) => {
+              dbg(1, `[matrix] edit tool end failed: ${err.message}`);
+            });
         }
       }
       return;
@@ -383,7 +333,7 @@ export class Gateway {
       const e = event as { method?: string; message?: unknown; notifyType?: string };
       if (e.method === "notify" && typeof e.message === "string") {
         const icon = e.notifyType === "error" ? "❌" : e.notifyType === "warning" ? "⚠️" : "ℹ️";
-        await this.reply(this.currentChatId || this.allowedUserId, `${icon} ${e.message}`);
+        await this.reply(this.currentChatId || this.homeRoom, `${icon} ${e.message}`);
       } else {
         dbg(1, `unhandled extension_ui_request method: ${e.method}`);
       }
@@ -395,13 +345,28 @@ export class Gateway {
     dbg(1, `unhandled pi event type: ${type}`);
   };
 
-  sendTyping(chatId: number | string): void {
+  // Shows an error in the placeholder (or a new message if there is none).
+  // Called by handlePiEvent on message_end and agent_end; piErrorSent keeps it to once.
+  async surfaceError(roomId: string, error: string): Promise<void> {
+    try {
+      if (this.currentPlaceholderMessageId) {
+        await this.api.edit(roomId, this.currentPlaceholderMessageId, `❌ Error: ${error}`);
+      } else {
+        this.currentPlaceholderMessageId = await this.api.send(roomId, `❌ Error: ${error}`);
+      }
+      this.piErrorSent = true;
+    } catch (err) {
+      console.error(`[matrix] error message failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  sendTyping(roomId: string): void {
     const now = Date.now();
     if (now - this.lastTypingSent < 4000) return;
     this.lastTypingSent = now;
-    dbg(1, `typing → ${chatId}`);
-    this.api.sendChatAction?.(chatId, "typing")?.catch((err: Error) => {
-      console.error(`[telegram] sendChatAction failed: ${err.message}`);
+    dbg(1, `typing → ${roomId}`);
+    this.api.typing(roomId).catch((err: Error) => {
+      console.error(`[matrix] typing failed: ${err.message}`);
     });
   }
 
@@ -420,9 +385,9 @@ export class Gateway {
     return resp;
   }
 
-  async reply(chatId: number | string, text: string, extra?: Record<string, unknown>): Promise<void> {
-    await this.api.sendMessage(chatId, text, extra).catch((err: Error) =>
-      console.error(`[telegram] reply failed: ${err.message}`),
+  async reply(roomId: string, text: string, fmt?: "md" | "pre"): Promise<void> {
+    await this.api.send(roomId, text, fmt).catch((err: Error) =>
+      console.error(`[matrix] reply failed: ${err.message}`),
     );
   }
 
@@ -430,26 +395,19 @@ export class Gateway {
   // Also called by steerPi() while a run may still be going (rejected steer,
   // e.g. an extension command like /undo, which pi refuses to queue): then the
   // run's state is left alone.
-  async startPiSession(
-    chatId: number | string,
-    text: string,
-    api: TelegramApi = this.api,
-    images?: ImageContent[],
-  ): Promise<void> {
-    dbg(1, `startPiSession chat=${chatId} text="${text.slice(0, 80)}${text.length > 80 ? "..." : ""}" images=${images?.length ?? 0}`);
+  async startPiSession(roomId: string, text: string): Promise<void> {
+    dbg(1, `startPiSession room=${roomId} text="${text.slice(0, 80)}${text.length > 80 ? "..." : ""}"`);
     const busy = this.piStreaming;
     this.piStreaming = true;
-    this.currentChatId = chatId;
+    this.currentChatId = roomId;
     if (!busy) {
       this.lastPiError = undefined;
       this.piErrorSent = false;
-      this.currentPlaceholderMessageId = 0;
+      this.currentPlaceholderMessageId = "";
       this.toolMessages.clear();
     }
 
-    const cmd: Record<string, unknown> = { type: "prompt", message: text };
-    if (images && images.length > 0) cmd.images = images;
-    const resp = await this.requestPi(cmd);
+    const resp = await this.requestPi({ type: "prompt", message: text });
     const disposition = (resp.data as { disposition?: string } | undefined)?.disposition;
     if (resp.success && disposition !== "handled") return;
 
@@ -460,28 +418,21 @@ export class Gateway {
     dbg(1, `prompt started no run (success=${resp.success} disposition=${disposition} busy=${busy})`);
     if (!busy) {
       this.piStreaming = false;
-      this.currentChatId = 0;
+      this.currentChatId = "";
     }
-    if (!resp.success) await this.reply(chatId, `❌ ${resp.error ?? "Prompt failed"}`);
+    if (!resp.success) await this.reply(roomId, `❌ ${resp.error ?? "Prompt failed"}`);
   }
 
   // Steer a message into pi's current run. Falls back to a fresh prompt run if
   // pi rejects the steer (e.g. sent right at agent_end — piStreaming is only
   // cleared on agent_settled, so that race can happen) or an input handler
   // consumed it without starting work (disposition "handled").
-  async steerPi(
-    chatId: number | string,
-    text: string,
-    api: TelegramApi = this.api,
-    images?: ImageContent[],
-  ): Promise<void> {
-    const cmd: Record<string, unknown> = { type: "steer", message: text };
-    if (images && images.length > 0) cmd.images = images;
-    const resp = await this.requestPi(cmd);
+  async steerPi(roomId: string, text: string): Promise<void> {
+    const resp = await this.requestPi({ type: "steer", message: text });
     const disposition = (resp.data as { disposition?: string } | undefined)?.disposition;
     if (resp.success && disposition === "queued") return;
     dbg(1, `steer not queued (success=${resp.success} disposition=${disposition}), resending as prompt`);
-    await this.startPiSession(chatId, text, api, images);
+    await this.startPiSession(roomId, text);
   }
 
   // Abort pi and drain its steering/follow-up queues. Called by /abort.
@@ -489,7 +440,7 @@ export class Gateway {
   // running them after abort (abort alone continues the run with queued
   // messages remaining — pi RPC docs). Replies plain "🛑 Aborted." if the
   // clear_queue response takes longer than 1500ms.
-  async abortPi(chatId: number | string): Promise<void> {
+  async abortPi(roomId: string): Promise<void> {
     this.currentRelay?.cancel();
     this.currentRelay = null;
     this.piStreaming = false;
@@ -502,7 +453,7 @@ export class Gateway {
     clearTimeout(timer);
     const d = resp?.success ? resp.data as { steering?: string[]; followUp?: string[] } | undefined : undefined;
     const queued = (d?.steering?.length ?? 0) + (d?.followUp?.length ?? 0);
-    await this.reply(chatId, queued ? `🛑 Aborted. Cleared ${queued} queued messages.` : "🛑 Aborted.");
+    await this.reply(roomId, queued ? `🛑 Aborted. Cleared ${queued} queued messages.` : "🛑 Aborted.");
   }
 
   resetSession(caller: string): void {
@@ -512,8 +463,8 @@ export class Gateway {
     this.piStreaming = false;
     this.turnToolCounts.clear();
     this.toolMessages.clear();
-    this.currentChatId = 0;
-    this.currentPlaceholderMessageId = 0;
+    this.currentChatId = "";
+    this.currentPlaceholderMessageId = "";
     this.lastPiError = undefined;
     this.piErrorSent = false;
     this.currentSessionId = null;
@@ -534,7 +485,7 @@ export class Gateway {
     return sessions;
   }
 
-  async switchToSession(chatId: number | string, sessionId: string): Promise<void> {
+  async switchToSession(roomId: string, sessionId: string): Promise<void> {
     const info = this.sessionPicker.get(sessionId);
     if (!info) {
       console.error(`[gateway] switchToSession: session ${sessionId} not in picker`);
@@ -545,43 +496,43 @@ export class Gateway {
     this.resetSession("switchToSession");
     const resp = await this.requestPi({ type: "switch_session", sessionPath: info.path });
     if (!resp.success) {
-      await this.reply(chatId, `❌ Switch failed: ${resp.error ?? "unknown error"}`);
+      await this.reply(roomId, `❌ Switch failed: ${resp.error ?? "unknown error"}`);
       return;
     }
-    await this.cmdState(chatId);
+    await this.cmdState(roomId);
   }
 
   // ------------------------------------------------------------
-  // Slash command handlers — called from the bot wiring at the bottom of this
-  // file. Each awaits its pi response and replies to chatId. The bot wiring
-  // fires them with `void`: grammy handles updates one at a time, so awaiting
-  // a slow command (e.g. /compact) there would block /abort.
+  // Slash command handlers — called from dispatchCommand() below. Each awaits
+  // its pi response and replies to roomId. dispatchCommand fires them with
+  // `void` and never awaits: awaiting a slow command (e.g. /compact) would
+  // delay a following /abort.
   // ------------------------------------------------------------
 
   // Also called after /new, /delete, /resume and at startup
-  async cmdState(chatId: number | string): Promise<void> {
+  async cmdState(roomId: string): Promise<void> {
     const resp = await this.requestPi({ type: "get_state" });
     if (!resp.success) {
-      await this.reply(chatId, `❌ Status failed: ${resp.error ?? "unknown error"}`);
+      await this.reply(roomId, `❌ Status failed: ${resp.error ?? "unknown error"}`);
       return;
     }
     const data = resp.data as { sessionId?: string } | undefined;
     if (data?.sessionId) this.currentSessionId = data.sessionId;
-    await this.showStatus(chatId, resp.data);
+    await this.showStatus(roomId, resp.data);
   }
 
-  async cmdNew(chatId: number | string): Promise<void> {
+  async cmdNew(roomId: string): Promise<void> {
     this.resetSession("/new");
     const resp = await this.requestPi({ type: "new_session" });
     if (!resp.success) {
-      await this.reply(chatId, `❌ New session failed: ${resp.error ?? "unknown error"}`);
+      await this.reply(roomId, `❌ New session failed: ${resp.error ?? "unknown error"}`);
       return;
     }
-    await this.reply(chatId, "🆕 New session. Ready to roll 🫡");
-    await this.cmdState(chatId);
+    await this.reply(roomId, "🆕 New session. Ready to roll 🫡");
+    await this.cmdState(roomId);
   }
 
-  async cmdDelete(chatId: number | string): Promise<void> {
+  async cmdDelete(roomId: string): Promise<void> {
     const sessionId = this.currentSessionId;
     if (sessionId) {
       try {
@@ -608,44 +559,75 @@ export class Gateway {
     this.resetSession("/delete");
     const resp = await this.requestPi({ type: "new_session" });
     if (!resp.success) {
-      await this.reply(chatId, `❌ New session failed: ${resp.error ?? "unknown error"}`);
+      await this.reply(roomId, `❌ New session failed: ${resp.error ?? "unknown error"}`);
       return;
     }
-    await this.reply(chatId, "🗑️ Session deleted. New session: standing by 🫡");
-    await this.cmdState(chatId);
+    await this.reply(roomId, "🗑️ Session deleted. New session: standing by 🫡");
+    await this.cmdState(roomId);
   }
 
-  async cmdSession(chatId: number | string): Promise<void> {
+  // /resume lists recent sessions; /resume <n> switches (replaces Telegram's inline keyboard)
+  async cmdResume(roomId: string, arg: string): Promise<void> {
+    if (!arg) {
+      const sessions = this.scanRecentSessions();
+      if (sessions.length === 0) {
+        await this.reply(roomId, "📭 No previous sessions found.");
+        return;
+      }
+      const lines = sessions.map((s, i) =>
+        `${i + 1}. ${formatSessionDate(s.created)} - ${s.name ?? s.id.slice(-12)}`);
+      await this.reply(roomId, `📋 Resume a session with /resume <n>:\n\n${lines.join("\n")}`, "pre");
+      return;
+    }
+    // Use the list /resume showed (Map keeps scan order): rescanning could reorder it under the user.
+    // Scan only if there is none yet, e.g. after a restart.
+    if (this.sessionPicker.size === 0) this.scanRecentSessions();
+    const info = [...this.sessionPicker.values()][parseInt(arg, 10) - 1];
+    if (!info) {
+      await this.reply(roomId, "❌ No such number. Run /resume for the list.");
+      return;
+    }
+    await this.reply(roomId, `📋 Resuming session: ${formatSessionDate(info.created)} - ${info.name ?? info.id.slice(-12)}`);
+    await this.switchToSession(roomId, info.id);
+  }
+
+  async cmdSession(roomId: string): Promise<void> {
     const stats = this.requestPi({ type: "get_session_stats" });
-    await this.cmdState(chatId);
+    await this.cmdState(roomId);
     const resp = await stats;
-    if (resp.success) await this.showStats(chatId, resp.data);
+    if (resp.success) await this.showStats(roomId, resp.data);
   }
 
-  async cmdLast(chatId: number | string): Promise<void> {
+  async cmdLast(roomId: string): Promise<void> {
     const resp = await this.requestPi({ type: "get_last_assistant_text" });
     if (!resp.success) {
-      await this.reply(chatId, `❌ ${resp.error ?? "unknown error"}`);
+      await this.reply(roomId, `❌ ${resp.error ?? "unknown error"}`);
       return;
     }
-    await this.showLastMessage(chatId, resp.data);
+    await this.showLastMessage(roomId, resp.data);
   }
 
-  async cmdName(chatId: number | string, name: string): Promise<void> {
+  async cmdName(roomId: string, name: string): Promise<void> {
     const resp = await this.requestPi({ type: "set_session_name", name });
-    await this.reply(chatId, resp.success ? "✏️ Named." : `❌ Naming failed: ${resp.error ?? "unknown error"}`);
+    await this.reply(roomId, resp.success ? "✏️ Named." : `❌ Naming failed: ${resp.error ?? "unknown error"}`);
   }
 
-  async cmdModels(chatId: number | string, filter?: string): Promise<void> {
+  // /model lists; /model <filter> lists matches; /model <provider>/<id> (exact) switches
+  async cmdModels(roomId: string, filter?: string): Promise<void> {
     const resp = await this.requestPi({ type: "get_available_models" });
     if (!resp.success) {
-      await this.reply(chatId, `❌ ${resp.error ?? "unknown error"}`);
+      await this.reply(roomId, `❌ ${resp.error ?? "unknown error"}`);
       return;
     }
-    await this.showModels(chatId, resp.data, filter);
+    const models = (resp.data as { models?: ModelInfo[] } | undefined)?.models ?? [];
+    const exact = filter ? models.find((m) => `${m.provider}/${m.id}`.toLowerCase() === filter.toLowerCase()) : undefined;
+    if (exact) {
+      await this.reply(roomId, await this.setModel(exact.provider!, exact.id!));
+      return;
+    }
+    await this.showModels(roomId, models, filter);
   }
 
-  // Returns the text for the model picker message (edited in place by the caller)
   async setModel(provider: string, modelId: string): Promise<string> {
     const resp = await this.requestPi({ type: "set_model", provider, modelId });
     return resp.success
@@ -653,104 +635,110 @@ export class Gateway {
       : `❌ Model switch failed: ${resp.error ?? "unknown error"}`;
   }
 
-  async cmdThinkingLevels(chatId: number | string): Promise<void> {
+  async cmdThinkingLevels(roomId: string): Promise<void> {
     const resp = await this.requestPi({ type: "get_available_thinking_levels" });
     if (!resp.success) {
-      await this.reply(chatId, `❌ ${resp.error ?? "unknown error"}`);
+      await this.reply(roomId, `❌ ${resp.error ?? "unknown error"}`);
       return;
     }
-    await this.showThinkingLevels(chatId, resp.data);
+    const levels = (resp.data as { levels?: string[] } | undefined)?.levels ?? [];
+    if (levels.length === 0) {
+      await this.reply(roomId, "❌ No thinking levels available.");
+      return;
+    }
+    await this.reply(roomId, `💭 Available thinking levels, set with /think <level>:\n\n${levels.join("\n")}`, "pre");
   }
 
-  async cmdSetThinkingLevel(chatId: number | string, level: string): Promise<void> {
+  async cmdSetThinkingLevel(roomId: string, level: string): Promise<void> {
     const resp = await this.requestPi({ type: "set_thinking_level", level });
-    await this.reply(chatId, resp.success
+    await this.reply(roomId, resp.success
       ? `💭 Thinking level: ${level}`
       : `❌ Thinking level failed: ${resp.error ?? "unknown error"}`);
   }
 
-  async cmdCompact(chatId: number | string, customInstructions?: string): Promise<void> {
+  async cmdCompact(roomId: string, customInstructions?: string): Promise<void> {
     const cmd: Record<string, unknown> = { type: "compact" };
     if (customInstructions) cmd.customInstructions = customInstructions;
     const resp = await this.requestPi(cmd);
     if (!resp.success) {
-      await this.reply(chatId, `❌ Compaction failed: ${resp.error ?? "unknown error"}`);
+      await this.reply(roomId, `❌ Compaction failed: ${resp.error ?? "unknown error"}`);
       return;
     }
-    await this.showCompact(chatId, resp.data);
+    await this.showCompact(roomId, resp.data);
   }
 
-  async cmdAbortBash(chatId: number | string): Promise<void> {
+  async cmdAbortBash(roomId: string): Promise<void> {
     const resp = await this.requestPi({ type: "abort_bash" });
-    await this.reply(chatId, resp.success ? "🛑 Bash aborted." : `❌ ${resp.error ?? "unknown error"}`);
+    await this.reply(roomId, resp.success ? "🛑 Bash aborted." : `❌ ${resp.error ?? "unknown error"}`);
   }
 
-  // !command / !!command from handleTextMessage
-  async runBash(chatId: number | string, command: string, excludeFromContext: boolean): Promise<void> {
+  // !command / !!command from handleMessage
+  async runBash(roomId: string, command: string, excludeFromContext: boolean): Promise<void> {
     const resp = await this.requestPi({ type: "bash", command, ...(excludeFromContext ? { excludeFromContext: true } : {}) });
     if (!resp.success) {
-      await this.reply(chatId, `❌ Bash failed: ${resp.error ?? "unknown error"}`);
+      await this.reply(roomId, `❌ Bash failed: ${resp.error ?? "unknown error"}`);
       return;
     }
     const d = resp.data as { output?: string; exitCode?: number; truncated?: boolean } | undefined;
     const header = `Exit code: ${d?.exitCode ?? "?"}${d?.truncated ? " (truncated)" : ""}`;
     const output = d?.output ?? "(no output)";
-    const chunks = splitTelegramText(`${header}\n\n${output}`, 3900);
-    for (const chunk of chunks) {
-      await this.reply(chatId, `<pre>${htmlEscape(chunk)}</pre>`, { parse_mode: "HTML" });
+    await this.reply(roomId, `${header}\n\n${output}`, "pre"); // api.send splits long output
+  }
+
+  // Dispatches a known slash command; returns false for unknown ones, which
+  // then pass through to pi as a prompt (skills, extension commands).
+  // Telegram had a command menu; Matrix has none, so we only recognize the text.
+  dispatchCommand(roomId: string, name: string, arg: string): boolean {
+    dbg(1, `/${name} ${arg}`);
+    switch (name) {
+      case "new": void this.cmdNew(roomId); return true;
+      case "abort": void this.abortPi(roomId); return true;
+      case "abort_bash": void this.cmdAbortBash(roomId); return true;
+      case "status": void this.showDaemonStatus(roomId); return true;
+      case "session": void this.cmdSession(roomId); return true;
+      case "last": void this.cmdLast(roomId); return true;
+      case "delete": void this.cmdDelete(roomId); return true;
+      case "resume": void this.cmdResume(roomId, arg); return true;
+      case "model": void this.cmdModels(roomId, arg || undefined); return true;
+      case "compact": void this.cmdCompact(roomId, arg || undefined); return true;
+      case "name":
+        if (!arg) void this.reply(roomId, "ℹ️ Usage: /name <name>");
+        else void this.cmdName(roomId, arg);
+        return true;
+      case "think":
+        if (arg) void this.cmdSetThinkingLevel(roomId, arg);
+        else void this.cmdThinkingLevels(roomId);
+        return true;
+      case "quit":
+        void this.reply(roomId, "🫡 kklaw — station secured. Going dark.").then(() => process.exit(0));
+        return true;
+      default: return false;
     }
   }
 
-  async showStatus(chatId: number | string, data: unknown): Promise<void> {
+  async showStatus(roomId: string, data: unknown): Promise<void> {
     const s = data as Record<string, unknown> | undefined;
     if (!s) return;
 
     const model = s.model as { provider?: string; modelId?: string; id?: string } | undefined;
-    const modelName = htmlEscape(model
+    const modelName = model
       ? `${model.provider ?? "?"}/${model.modelId ?? model.id ?? "?"}`
-      : "?");
+      : "?";
 
-    const sessionId = htmlEscape(String(s.sessionId ?? "?"));
-    const sessionName = s.sessionName ? htmlEscape(`"${s.sessionName}"`) : "";
+    const sessionId = String(s.sessionId ?? "?");
+    const sessionName = s.sessionName ? `"${s.sessionName}"` : "";
     const lines = [
       `🤖 Model:         ${modelName}`,
       `📋 Session:       ${sessionId}${sessionName ? ` (${sessionName})` : ""}`,
       `💬 Messages:      ${s.messageCount ?? 0}${s.pendingMessageCount ? ` (+${s.pendingMessageCount} pending)` : ""}`,
       `💭 Thinking:      ${s.thinkingLevel ?? "?"}`,
     ];
-    if (s.sessionFile) {
-      const file = String(s.sessionFile);
-      lines.push(`📁 Session file:  ${htmlEscape(file)}`);
-    }
-    const text = `<pre>${lines.join("\n")}</pre>`;
-    await this.api.sendMessage(chatId, text, { parse_mode: "HTML" }).catch((err: Error) =>
-      console.error(`[telegram] showStatus failed: ${err.message}`),
-    );
+    if (s.sessionFile) lines.push(`📁 Session file:  ${String(s.sessionFile)}`);
+    await this.reply(roomId, lines.join("\n"), "pre");
   }
 
-  async showThinkingLevels(chatId: number | string, data: unknown): Promise<void> {
-    const d = data as { levels?: string[] } | undefined;
-    const levels = d?.levels ?? [];
-
-    if (levels.length === 0) {
-      await this.api.sendMessage(chatId, "❌ No thinking levels available.").catch((err: Error) =>
-        console.error(`[telegram] showThinkingLevels failed: ${err.message}`),
-      );
-      return;
-    }
-
-    const lines = [`💭 Available thinking levels (${levels.length}):`, ""];
-    for (const l of levels) lines.push(l);
-    const text = `<pre>${htmlEscape(lines.join("\n"))}</pre>`;
-    const inline_keyboard = [levels.map(l => ({ text: l, callback_data: `think:${l}` }))];
-    await this.api.sendMessage(chatId, text, { parse_mode: "HTML", reply_markup: { inline_keyboard } }).catch((err: Error) =>
-      console.error(`[telegram] showThinkingLevels failed: ${err.message}`),
-    );
-  }
-
-  async showDaemonStatus(chatId: number | string): Promise<void> {
-    const now = Date.now();
-    const uptimeMs = now - this.startedAt.getTime();
+  async showDaemonStatus(roomId: string): Promise<void> {
+    const uptimeMs = Date.now() - this.startedAt.getTime();
     const uptimeH = Math.floor(uptimeMs / 3600000);
     const uptimeM = Math.floor((uptimeMs % 3600000) / 60000);
     const uptimeS = Math.floor((uptimeMs % 60000) / 1000);
@@ -768,123 +756,54 @@ export class Gateway {
       `📑 Cached sessions: ${this.sessionPicker.size}`,
       `🔧 Active tools: ${this.toolMessages.size}`,
     ];
-    const text = `<pre>${lines.join("\n")}</pre>`;
-    await this.api.sendMessage(chatId, text, { parse_mode: "HTML" }).catch((err: Error) =>
-      console.error(`[telegram] showDaemonStatus failed: ${err.message}`),
-    );
+    await this.reply(roomId, lines.join("\n"), "pre");
   }
 
-  async showLastMessage(chatId: number | string, data: unknown): Promise<void> {
+  async showLastMessage(roomId: string, data: unknown): Promise<void> {
     const d = data as Record<string, unknown> | undefined;
     if (!d) return;
     const text = d.text as string | null | undefined;
-    if (!text) {
-      await this.api.sendMessage(chatId, "💬 (No assistant messages yet.)").catch((err: Error) =>
-        console.error(`[telegram] showLastMessage failed: ${err.message}`),
-      );
-      return;
-    }
-    const chunks = splitTelegramText(text, 4000);
-    for (const raw of chunks) {
-      // XXX: if this try/catch-with-plain-fallback pattern appears in more
-      // call sites, extract a sendMessageSafe() utility
-      const md = escapeText(raw);
-      try {
-        await this.api.sendMessage(chatId, md, { parse_mode: "MarkdownV2" });
-      } catch (err) {
-        if (isParseError(err)) {
-          await this.api.sendMessage(chatId, raw);
-        } else {
-          console.error(`[telegram] showLastMessage failed: ${err instanceof Error ? err.message : String(err)}`);
-        }
-      }
-    }
+    await this.reply(roomId, text || "💬 (No assistant messages yet.)", text ? "md" : undefined);
   }
 
-  async showModels(chatId: number | string, data: unknown, modelFilter?: string): Promise<void> {
-    const d = data as { models?: ModelInfo[] } | undefined;
-    const models = d?.models ?? [];
-
+  async showModels(roomId: string, models: ModelInfo[], modelFilter?: string): Promise<void> {
+    let list = models;
     if (modelFilter) {
       const filter = modelFilter.toLowerCase();
-      const matches = models.filter(m =>
+      list = models.filter(m =>
         (m.name ?? "").toLowerCase().includes(filter) ||
         (m.id ?? "").toLowerCase().includes(filter) ||
         `${m.provider ?? ""}/${m.id ?? ""}`.toLowerCase().includes(filter)
       );
-
-      if (matches.length === 0) {
-        await this.api.sendMessage(chatId, `No models matching "${filter}".`).catch((err: Error) =>
-          console.error(`[telegram] showModels failed: ${err.message}`),
-        );
+      if (list.length === 0) {
+        await this.reply(roomId, `No models matching "${modelFilter}".`);
         return;
       }
-
-      const inline_keyboard = matches.map(m => [{
-        text: `${m.provider}/${m.id}`,
-        callback_data: `model:${m.provider}/${m.id}`,
-      }]);
-      await this.api.sendMessage(chatId, `🔍 Models matching "${filter}":`, {
-        reply_markup: { inline_keyboard },
-      }).catch((err: Error) =>
-        console.error(`[telegram] showModels failed: ${err.message}`),
-      );
-    } else {
-      if (models.length === 0) {
-        await this.api.sendMessage(chatId, "No models available.").catch((err: Error) =>
-          console.error(`[telegram] showModels failed: ${err.message}`),
-        );
-        return;
-      }
-
-      const lines = [`🤖 Available models (${models.length}):`, ""];
-      for (const m of models) {
-        const ctx = m.contextWindow ? `${(m.contextWindow / 1000).toFixed(0)}K` : "?";
-        const modIcons = ["📝"];
-        for (const mod of (m.input as string[] | undefined) ?? []) {
-          if (mod === "image") modIcons.push("🏙️");
-          else if (mod === "audio") modIcons.push("🎤");
-          else if (mod === "video") modIcons.push("🎬");
-        }
-        const modStr = modIcons.join("");
-        const costStr = m.cost ? `$${m.cost.input}/${m.cost.output}` : "?";
-        const name = htmlEscape(m.name ?? m.id ?? "?");
-        lines.push(`${htmlEscape(m.provider ?? "?")}/${htmlEscape(m.id ?? "?")} — ${name}`);
-        lines.push(`  ${modStr}  ${costStr}  ${ctx}`);
-      }
-      const maxLen = 3900;
-      // tagOverhead = strlen("<pre></pre>") = 11
-      // reduce adds 1 for a newline after every line (including last); the
-      // -1 compensates because join("\n") does not add a trailing newline
-      const tagOverhead = 11;
-      const totalLen = tagOverhead + lines.reduce((s, l) => s + l.length + 1, 0) - 1;
-      if (totalLen <= maxLen) {
-        const text = `<pre>${lines.join("\n")}</pre>`;
-        await this.api.sendMessage(chatId, text, { parse_mode: "HTML" }).catch((err: Error) =>
-          console.error(`[telegram] showModels failed: ${err.message}`),
-        );
-      } else {
-        let start = 0;
-        while (start < lines.length) {
-          let end = start;
-          let curLen = tagOverhead;
-          while (end < lines.length) {
-            const add = lines[end]!.length + 1;
-            if (curLen + add > maxLen && end > start) break;
-            curLen += add;
-            end++;
-          }
-          const chunk = lines.slice(start, end).join("\n");
-          await this.api.sendMessage(chatId, `<pre>${chunk}</pre>`, { parse_mode: "HTML" }).catch((err: Error) =>
-            console.error(`[telegram] showModels failed: ${err.message}`),
-          );
-          start = end;
-        }
-      }
+    } else if (list.length === 0) {
+      await this.reply(roomId, "No models available.");
+      return;
     }
+
+    const lines = [modelFilter
+      ? `🔍 Models matching "${modelFilter}" (switch with /model <provider>/<id>):`
+      : `🤖 Available models (${list.length}), switch with /model <provider>/<id>:`, ""];
+    for (const m of list) {
+      const ctx = m.contextWindow ? `${(m.contextWindow / 1000).toFixed(0)}K` : "?";
+      const modIcons = ["📝"];
+      for (const mod of m.input ?? []) {
+        if (mod === "image") modIcons.push("🏙️");
+        else if (mod === "audio") modIcons.push("🎤");
+        else if (mod === "video") modIcons.push("🎬");
+      }
+      const costStr = m.cost ? `$${m.cost.input}/${m.cost.output}` : "?";
+      lines.push(`${m.provider ?? "?"}/${m.id ?? "?"} — ${m.name ?? m.id ?? "?"}`);
+      lines.push(`  ${modIcons.join("")}  ${costStr}  ${ctx}`);
+    }
+    // XXX: long lists become many messages (api.send splits); filter to narrow
+    await this.reply(roomId, lines.join("\n"), "pre");
   }
 
-  async showCompact(chatId: number | string, data: unknown): Promise<void> {
+  async showCompact(roomId: string, data: unknown): Promise<void> {
     const d = data as { tokensBefore?: number; estimatedTokensAfter?: number } | undefined;
     const tok = (n: number) => n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n);
     const lines = ["🗜️ Compacted"];
@@ -894,13 +813,10 @@ export class Gateway {
     if (d?.estimatedTokensAfter != null) {
       lines.push(`🔄 Context after: ~${tok(d.estimatedTokensAfter)} tokens (est.)`);
     }
-    const text = `<pre>${lines.join("\n")}</pre>`;
-    await this.api.sendMessage(chatId, text, { parse_mode: "HTML" }).catch((err: Error) =>
-      console.error(`[telegram] showCompact failed: ${err.message}`),
-    );
+    await this.reply(roomId, lines.join("\n"), "pre");
   }
 
-  async showStats(chatId: number | string, data: unknown): Promise<void> {
+  async showStats(roomId: string, data: unknown): Promise<void> {
     const s = data as Record<string, unknown> | undefined;
     if (!s) return;
 
@@ -908,7 +824,7 @@ export class Gateway {
     const tok = (n: number) => n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n);
 
     const lines = [
-      `📋 Session:       ${htmlEscape(String(s.sessionId ?? "?"))}`,
+      `📋 Session:       ${String(s.sessionId ?? "?")}`,
       `💬 Total messages: ${s.totalMessages ?? 0} (user: ${s.userMessages ?? 0}, assistant: ${s.assistantMessages ?? 0})`,
       `🔧 Tool calls:    ${s.toolCalls ?? 0} / results: ${s.toolResults ?? 0}`,
       `📥 Tokens in:     ${tokens ? tok(tokens.input!) : "?"}`,
@@ -917,232 +833,128 @@ export class Gateway {
       `📊 Tokens total:  ${tokens ? tok(tokens.total!) : "?"}`,
       `💰 Cost:          $${s.cost != null ? Number(s.cost).toFixed(4) : "?"}`,
     ];
-    if (s.sessionFile) {
-      const file = String(s.sessionFile);
-      lines.push(`📁 Session file:  ${htmlEscape(file)}`);
-    }
-    const text = `<pre>${lines.join("\n")}</pre>`;
-    await this.api.sendMessage(chatId, text, { parse_mode: "HTML" }).catch((err: Error) =>
-      console.error(`[telegram] showStats failed: ${err.message}`),
-    );
+    if (s.sessionFile) lines.push(`📁 Session file:  ${String(s.sessionFile)}`);
+    await this.reply(roomId, lines.join("\n"), "pre");
   }
 
   injectPrompt(text: string, filename: string): void {
-    const chatId = this.currentChatId || this.allowedUserId;
-    dbg(1, `injectPrompt file=${filename} chat=${chatId} text="${text.slice(0, 80)}${text.length > 80 ? "..." : ""}"`);
+    const roomId = this.currentChatId || this.homeRoom;
+    dbg(1, `injectPrompt file=${filename} room=${roomId} text="${text.slice(0, 80)}${text.length > 80 ? "..." : ""}"`);
 
     if (this.piStreaming) {
       dbg(1, `pi busy, steering injected prompt`);
-      void this.steerPi(chatId, text);
+      void this.steerPi(roomId, text);
       return;
     }
 
-    void this.startPiSession(chatId, text);
+    void this.startPiSession(roomId, text);
   }
 
-  async handleTextMessage(
-    ctx: MessageContext,
-    api: TelegramApi = this.api,
-  ): Promise<void> {
-    const userId = ctx.from?.id;
-    dbg(1, `message:text from user=${userId} chat=${ctx.chatId} text="${ctx.msg.text?.slice(0, 80)}"`);
+  // Access control: one user, one room. Everything else is ignored.
+  // Called by the wiring below for every incoming message.
+  accepts(sender: string, roomId: string): boolean {
+    return sender === this.allowedUser && roomId === this.homeRoom;
+  }
 
-    if (userId === undefined || userId !== this.allowedUserId) {
-      dbg(1, `rejected user ${userId} (allowed: ${this.allowedUserId})`);
-      return;
-    }
-
-    const text = ctx.msg.text;
+  // Called by the wiring below for every text message that passed accepts().
+  async handleMessage(roomId: string, eventId: string, raw: string): Promise<void> {
+    const text = raw.trim(); // one trimmed variable, so " !ls" and " /new" behave like "!ls" and "/new"
     if (!text) return;
+    if (verbosity >= 2) dbg(2, `matrix msg: ${JSON.stringify({ roomId, eventId, text })}`);
 
-    if (verbosity >= 2) {
-      dbg(2, `telegram msg: ${JSON.stringify({ userId, chatId: ctx.chatId, text })}`);
-    }
+    const cmd = /^\/(\w+)(?:\s+([\s\S]*))?$/.exec(text);
+    if (cmd && this.dispatchCommand(roomId, cmd[1]!.toLowerCase(), (cmd[2] ?? "").trim())) return;
 
     if (text.startsWith("!")) {
       const excludeFromContext = text.startsWith("!!");
       const command = text.slice(excludeFromContext ? 2 : 1).trim();
       if (!command) {
-        await ctx.reply("Usage: !&lt;command&gt;", { parse_mode: "HTML" });
+        await this.reply(roomId, "Usage: !<command>");
         return;
       }
-      void this.runBash(ctx.chatId, command, excludeFromContext);
+      void this.runBash(roomId, command, excludeFromContext);
       return;
     }
 
+    this.routePrompt(roomId, eventId, text);
+  }
+
+  // Busy pi: steer the running turn and react 👀; idle: start a new run.
+  // Called by handleMessage() and handleUpload().
+  routePrompt(roomId: string, eventId: string, text: string): void {
     if (this.piStreaming) {
       dbg(1, `pi busy, steering message`);
-      await ctx.react("👀");
-      void this.steerPi(ctx.chatId, text, api);
+      this.api.react(roomId, eventId, "👀").catch((err: Error) => dbg(1, `[matrix] react failed: ${err.message}`));
+      void this.steerPi(roomId, text);
       return;
     }
 
-    void this.startPiSession(ctx.chatId, text, api);
+    void this.startPiSession(roomId, text);
   }
 
-  async handlePhotoMessage(
-    ctx: PhotoMessageContext,
-    api: TelegramApi = this.api,
-  ): Promise<void> {
-    const userId = ctx.from?.id;
-    dbg(1, `message:photo from user=${userId} chat=${ctx.chatId} caption="${ctx.msg.caption?.slice(0, 80) ?? ""}"`);
-
-    if (userId === undefined || userId !== this.allowedUserId) {
-      dbg(1, `rejected user ${userId} (allowed: ${this.allowedUserId})`);
+  // Photo/file/voice/video from the user (m.image etc.): saved to UPLOAD_DIR, then
+  // pi is told the path (it reads the file itself, with its own tools). Called by the wiring.
+  // XXX: photos are not passed to the model as ImageContent; pi must open the file.
+  async handleUpload(roomId: string, eventId: string, content: Record<string, any>): Promise<void> {
+    const dir = uploadDir();
+    if (!dir) {
+      await this.reply(roomId, "❌ UPLOAD_DIR is not set. Cannot save files.");
       return;
     }
-
-    const text = ctx.msg.caption ?? "";
-
-    if (verbosity >= 2) {
-      dbg(2, `telegram photo msg: ${JSON.stringify({ userId, chatId: ctx.chatId, caption: text })}`);
+    if (typeof content.url !== "string") {
+      await this.reply(roomId, "❌ Attachment has no plain mxc:// url (encrypted room?).");
+      return;
     }
-
-    const photos = ctx.msg.photo;
-    if (!photos || photos.length === 0) return;
-
-    const largest = photos.reduce((a, b) =>
-      (a.file_size ?? 0) >= (b.file_size ?? 0) ? a : b
-    );
-
-    let images: ImageContent[];
+    if ((content.info?.size ?? 0) > MAX_UPLOAD_BYTES) {
+      await this.reply(roomId, `❌ File too large (limit ${MAX_UPLOAD_BYTES >> 20} MB).`);
+      return;
+    }
+    // Newer clients: `filename` + `body` = caption; older: `body` = filename.
+    const filename: string = content.filename ?? content.body ?? "";
+    const caption = content.filename && content.body !== content.filename ? String(content.body ?? "") : "";
+    // The name is user-controlled: basename + charset whitelist (no spaces: the path goes into a prompt) keep it inside `dir`.
+    const safe = basename(filename).replace(/[^\w.-]+/g, "_").slice(-100) || "file";
+    const path = join(dir, `${Date.now()}-${safe}`);
     try {
-      const buffer = await this.downloadFile(largest.file_id);
-      images = [{ type: "image", data: buffer.toString("base64"), mimeType: "image/jpeg" }];
-      const savedName = await this.saveUpload(buffer, "image/jpeg");
-      if (savedName) {
-        await ctx.reply(`📎 Saved: <code>${htmlEscape(savedName)}</code> — Sending to Pi…`, { parse_mode: "HTML" }).catch(() => {});
-      } else {
-        await ctx.reply("📤 Not saved (UPLOAD_DIR not set), directly sending to Pi…").catch(() => {});
-      }
+      await writeFile(path, await this.api.download(content.url, MAX_UPLOAD_BYTES), { mode: 0o600 }); // private photos
     } catch (err) {
-      console.error(`[telegram] photo download failed: ${err instanceof Error ? err.message : String(err)}`);
-      await ctx.reply("Failed to download photo.");
+      console.error(`[upload] ${err instanceof Error ? err.message : String(err)}`);
+      await this.reply(roomId, `❌ Upload failed: ${err instanceof Error ? err.message : String(err)}`);
       return;
     }
-
-    if (this.piStreaming) {
-      dbg(1, `pi busy, steering message`);
-      await ctx.react("👀");
-      void this.steerPi(ctx.chatId, text, api, images);
-      return;
-    }
-
-    void this.startPiSession(ctx.chatId, text, api, images);
-  }
-
-  async handleDocumentMessage(
-    ctx: DocumentMessageContext,
-    api: TelegramApi = this.api,
-  ): Promise<void> {
-    const userId = ctx.from?.id;
-    dbg(1, `message:document from user=${userId} chat=${ctx.chatId} caption="${ctx.msg.caption?.slice(0, 80) ?? ""}"`);
-
-    if (userId === undefined || userId !== this.allowedUserId) {
-      dbg(1, `rejected user ${userId} (allowed: ${this.allowedUserId})`);
-      return;
-    }
-
-    const doc = ctx.msg.document;
-    if (!doc?.file_id) return;
-
-    if (!uploadDir()) {
-      await ctx.reply("❌ UPLOAD_DIR is not set. Cannot save document.");
-      return;
-    }
-
-    if (verbosity >= 2) {
-      dbg(2, `telegram document msg: ${JSON.stringify({ userId, chatId: ctx.chatId, caption: ctx.msg.caption ?? "", mimeType: doc.mime_type })}`);
-    }
-
-    let buffer: Buffer;
-    try {
-      buffer = await this.downloadFile(doc.file_id);
-    } catch (err) {
-      console.error(`[telegram] document download failed: ${err instanceof Error ? err.message : String(err)}`);
-      await ctx.reply("Failed to download document.");
-      return;
-    }
-
-    const mimeType = doc.mime_type ?? "application/octet-stream";
-    const savedName = await this.saveUpload(buffer, mimeType, doc.file_name);
-    if (savedName) {
-      await ctx.reply(`📎 Saved: <code>${htmlEscape(savedName)}</code> — Pi can access it but was not notified.`, { parse_mode: "HTML" }).catch(() => {});
-    }
-  }
-
-  async handleVoiceMessage(
-    ctx: VoiceMessageContext,
-    api: TelegramApi = this.api,
-  ): Promise<void> {
-    const userId = ctx.from?.id;
-    dbg(1, `message:voice from user=${userId} chat=${ctx.chatId}`);
-
-    if (userId === undefined || userId !== this.allowedUserId) {
-      dbg(1, `rejected user ${userId} (allowed: ${this.allowedUserId})`);
-      return;
-    }
-
-    if (!uploadDir()) {
-      await ctx.reply("❌ UPLOAD_DIR is not set. Cannot save voice message.");
-      return;
-    }
-
-    const voice = ctx.msg.voice;
-    if (!voice?.file_id) return;
-
-    if (verbosity >= 2) {
-      dbg(2, `telegram voice msg: ${JSON.stringify({ userId, chatId: ctx.chatId, mimeType: voice.mime_type, duration: voice.duration })}`);
-    }
-
-    let buffer: Buffer;
-    try {
-      buffer = await this.downloadFile(voice.file_id);
-    } catch (err) {
-      console.error(`[telegram] voice download failed: ${err instanceof Error ? err.message : String(err)}`);
-      await ctx.reply("Failed to download voice message.");
-      return;
-    }
-
-    const mimeType = voice.mime_type ?? "audio/ogg";
-    const filename = `voice_${Date.now()}${extFromMime(mimeType)}`;
-    const savedName = await this.saveUpload(buffer, mimeType, filename);
-    if (!savedName) {
-      await ctx.reply("Failed to save voice message.");
-      return;
-    }
-
-    const prompt = `voice message from user: ${savedName}`;
-    await ctx.reply(`🎤 ${htmlEscape(prompt)}`, { parse_mode: "HTML" }).catch(() => {});
-
-    if (this.piStreaming) {
-      dbg(1, `pi busy, steering voice message`);
-      await ctx.react("👀");
-      void this.steerPi(ctx.chatId, prompt, api);
-      return;
-    }
-
-    void this.startPiSession(ctx.chatId, prompt, api);
+    dbg(1, `saved upload ${path}`);
+    this.routePrompt(roomId, eventId, `file from user: ${path}${caption ? `\n${caption}` : ""}`);
   }
 }
 
 // ============================================================
-// Telegram bot wiring & start (only when run as main)
+// Matrix wiring & start (only when run as main)
 // ============================================================
+
+function requireEnv(name: string): string {
+  const v = process.env[name];
+  if (!v) {
+    console.error(`FATAL: ${name} not set`);
+    process.exit(1);
+  }
+  return v;
+}
 
 if (import.meta.main) {
   (async () => {
-  if (!TOKEN) {
-    console.error("FATAL: TELEGRAM_BOT_TOKEN not set");
-    process.exit(1);
-  }
+  const homeserver = requireEnv("MATRIX_HOMESERVER");
+  const user = requireEnv("MATRIX_USER");
+  const password = requireEnv("MATRIX_PASSWORD");
+  const allowedUser = requireEnv("MATRIX_ALLOWED_USER"); // full mxid, e.g. @me:example.org
+  const deviceId = process.env.MATRIX_DEVICE_ID || "kklaw";
 
-  const bot = new Bot(TOKEN);
+  const client = new MatrixClient(homeserver);
+  await client.login({ user, password, deviceId, tokenFile: join(import.meta.dir, ".matrix-token.json") });
+  console.error(`[matrix] logged in as ${client.userId}, allowed user ${allowedUser}`);
 
   dbg(1, `PI_PATH=${PI_PATH}`);
-  dbg(1, `allowedUserId=${allowedUserId}`);
 
-  const gateway = new Gateway({ allowedUserId, api: bot.api, botToken: TOKEN });
+  const gateway = new Gateway({ allowedUser, api: client });
 
   function spawnPi(): void {
     const args = ["--mode", "rpc"];
@@ -1177,224 +989,59 @@ if (import.meta.main) {
     dbg(1, `pi pid=${gateway.piClient.pid}`);
   }
 
-  bot.command("start", async (ctx) => {
-    await ctx.reply("👋 Send a message to talk to pi.");
-  });
-
-  // All handlers below require auth — enforced by this filter
-  bot.filter((ctx) => ctx.from?.id === allowedUserId);
-
-  // Handlers that talk to pi fire gateway.cmd*() with `void` — see the
-  // "Slash command handlers" section of Gateway.
-  bot.command("new", (ctx) => {
-    dbg(1, "/new");
-    void gateway.cmdNew(ctx.chatId);
-  });
-
-  bot.command("abort", (ctx) => {
-    dbg(1, "/abort");
-    void gateway.abortPi(ctx.chatId);
-  });
-
-  bot.command("abort_bash", (ctx) => {
-    dbg(1, "/abort_bash");
-    void gateway.cmdAbortBash(ctx.chatId);
-  });
-
-  bot.command("status", async (ctx) => {
-    dbg(1, "/status");
-    await gateway.showDaemonStatus(ctx.chatId);
-  });
-
-  bot.command("session", (ctx) => {
-    dbg(1, "/session");
-    void gateway.cmdSession(ctx.chatId);
-  });
-
-  bot.command("last", (ctx) => {
-    dbg(1, "/last");
-    void gateway.cmdLast(ctx.chatId);
-  });
-
-  bot.command("name", async (ctx) => {
-    dbg(1, "/name");
-    const name = ctx.match?.trim();
-    if (!name) {
-      await ctx.reply("ℹ️ Usage: /name <name>");
-      return;
-    }
-    void gateway.cmdName(ctx.chatId, name);
-  });
-
-  bot.command("delete", (ctx) => {
-    dbg(1, "/delete");
-    void gateway.cmdDelete(ctx.chatId);
-  });
-
-  bot.command("resume", async (ctx) => {
-    dbg(1, "/resume");
-    const sessions = gateway.scanRecentSessions();
-
-    if (sessions.length === 0) {
-      await ctx.reply("📭 No previous sessions found.");
-      return;
-    }
-
-    const kb = new InlineKeyboard();
-    for (const s of sessions) {
-      const label = s.name
-        ? `${formatSessionDate(s.created)} - ${s.name}`
-        : `${formatSessionDate(s.created)} - ${s.id.slice(-12)}`;
-      kb.text(label, `resume:${s.id}`).row();
-    }
-
-    await ctx.reply("📋 Resume a session:", { reply_markup: kb });
-  });
-
-  bot.callbackQuery(/^resume:(.+)$/, async (ctx) => {
-
-    const sessionId = ctx.match?.[1];
-    if (!sessionId || !ctx.chat) return;
-
-    const info = gateway.sessionPicker.get(sessionId);
-
-    if (!info) {
-      await ctx.answerCallbackQuery("⏰ Expired. Run /resume again.");
-      return;
-    }
-
-    void gateway.switchToSession(ctx.chat.id, sessionId);
-    await ctx.answerCallbackQuery("✅ Switched.");
-
-    const label = info.name
-      ? `${info.name}`
-      : info.id.slice(-12);
-    await ctx.editMessageText(
-      `📋 Resumed session: ${formatSessionDate(info.created)} - ${label}`,
-    );
-  });
-
-  bot.command("quit", async (ctx) => {
-    dbg(1, "/quit");
-    await ctx.reply("🫡 kklaw — station secured. Going dark.");
-    process.exit(0);
-  });
-
-  bot.command("model", (ctx) => {
-    dbg(1, "/model");
-    void gateway.cmdModels(ctx.chatId, ctx.match?.trim() || undefined);
-  });
-
-  bot.command("think", (ctx) => {
-    dbg(1, "/think");
-    const level = ctx.match?.trim();
-    if (level) void gateway.cmdSetThinkingLevel(ctx.chatId, level);
-    else void gateway.cmdThinkingLevels(ctx.chatId);
-  });
-
-  bot.command("compact", (ctx) => {
-    dbg(1, "/compact");
-    void gateway.cmdCompact(ctx.chatId, ctx.match?.trim() || undefined);
-  });
-
-  bot.callbackQuery(/^model:(.+)$/, async (ctx) => {
-    const data = ctx.match?.[1];
-    if (!data) return;
-
-    const slash = data.indexOf("/");
-    if (slash === -1) return;
-    const provider = data.slice(0, slash);
-    const modelId = data.slice(slash + 1);
-
-    await ctx.answerCallbackQuery(`🔄 ${provider}/${modelId}…`);
-    void gateway.setModel(provider, modelId).then((text) =>
-      ctx.editMessageText(text).catch((err: Error) =>
-        console.error(`[telegram] model ack failed: ${err.message}`)));
-  });
-
-  bot.callbackQuery(/^think:(.+)$/, async (ctx) => {
-    const level = ctx.match?.[1];
-    if (!level || !ctx.chat) return;
-    await ctx.answerCallbackQuery(`💭 ${level}…`);
-    await ctx.editMessageText(`💭 Setting thinking level: ${level}…`);
-    void gateway.cmdSetThinkingLevel(ctx.chat.id, level);
-  });
-
-  bot.on("message:text", async (ctx) => {
-    await gateway.handleTextMessage(ctx as unknown as MessageContext, ctx.api);
-  });
-
-  bot.on("message:photo", async (ctx) => {
-    // grammy context satisfies PhotoMessageContext (has photo[], optional caption)
-    await gateway.handlePhotoMessage(ctx as unknown as PhotoMessageContext, ctx.api);
-  });
-
-  bot.on("message:document", async (ctx) => {
-    // grammy context satisfies DocumentMessageContext (has document.file_id, document.mime_type, optional caption)
-    await gateway.handleDocumentMessage(ctx as unknown as DocumentMessageContext, ctx.api);
-  });
-
-  bot.on("message:voice", async (ctx) => {
-    // grammy context satisfies VoiceMessageContext (has voice.file_id, voice.mime_type, optional caption)
-    await gateway.handleVoiceMessage(ctx as unknown as VoiceMessageContext, ctx.api);
-  });
-
-  // Clear any chat-scoped commands from other bots (chat-scope overrides global scope)
-  const chatScoped = await bot.api.getMyCommands({
-    scope: { type: "chat", chat_id: allowedUserId },
-  });
-  if (chatScoped.length > 0) {
-    await bot.api.deleteMyCommands({
-      scope: { type: "chat", chat_id: allowedUserId },
-    });
-    console.error("[cmd] cleared stale chat-scoped commands:", chatScoped.map(c => c.command));
-  }
-
-  await bot.api.setMyCommands([
-    { command: "resume",    description: "Switch to a previous session" },
-    { command: "last",      description: "Show last assistant response text" },
-    { command: "new",       description: "Start a new session" },
-    { command: "delete",    description: "Delete the current session and start a new one" },
-    { command: "abort",     description: "Abort the current agent turn" },
-    { command: "abort_bash",description: "Abort the running bash command" },
-    { command: "status",    description: "Show daemon status (uptime, Pi state)" },
-    { command: "session",   description: "Show session state (model, messages, thinking)" },
-    { command: "name",      description: "Set a display name for the current session" },
-    { command: "quit",      description: "Exit the daemon" },
-    { command: "model",     description: "List / filter available models, or switch model" },
-    { command: "think",     description: "List / set thinking level (off..max)" },
-    { command: "compact",   description: "Compact conversation context to reduce token usage" },
-  ]).catch((err: Error) => {
-    console.error(`[cmd] setMyCommands failed: ${err.message}`);
-  });
-
-
-  const UPLOAD_DIR = uploadDir();
-  if (UPLOAD_DIR) {
-    await mkdir(UPLOAD_DIR, { recursive: true });
-    dbg(1, `upload dir ensured: ${UPLOAD_DIR}`);
-  }
-
+  // Spawn pi before any network round-trips: a message arriving during startup must find it.
   spawnPi();
-  void gateway.cmdState(allowedUserId);
-  bot.api.sendMessage(allowedUserId, "🫡 kklaw — station green. Ready for tasking.").catch((err: Error) =>
-    console.error(`[telegram] welcome send failed: ${err.message}`),
-  );
+
+  // One user, one room: the home room is a DM with the allowed user. An invite
+  // from them is accepted and becomes the home room (latest wins); at startup
+  // we reuse an existing 2-member room, or create one and invite them.
+  // Everything else (other senders, other rooms, other inviters) is ignored.
+  let onReady!: () => void;
+  const ready = new Promise<void>((r) => { onReady = r; });
+  void client.startSync({
+    onReady,
+    async onInvite(roomId, inviter) {
+      if (inviter !== allowedUser) { dbg(1, `ignoring invite from ${inviter}`); return; }
+      await client.join(roomId);
+      gateway.homeRoom = roomId;
+      console.error(`[matrix] joined ${roomId} (invite from ${inviter})`);
+    },
+    onMessage(m) {
+      if (!gateway.accepts(m.sender, m.roomId)) {
+        dbg(1, `ignored message from ${m.sender} in ${m.roomId}`);
+        return;
+      }
+      if (m.edit) return;
+      if (m.msgtype === "m.text") {
+        void gateway.handleMessage(m.roomId, m.eventId, m.body);
+      } else if (["m.image", "m.file", "m.audio", "m.video"].includes(m.msgtype)) {
+        void gateway.handleUpload(m.roomId, m.eventId, m.content);
+      }
+    },
+  }).catch((err) => {
+    console.error(`FATAL: matrix sync: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  });
+
+  await ready;
+  if (!gateway.homeRoom) {
+    gateway.homeRoom = (await client.findDm(allowedUser)) ?? (await client.createDm(allowedUser));
+    console.error(`[matrix] home room ${gateway.homeRoom}`);
+  }
+
+  const upDir = uploadDir();
+  if (upDir) await mkdir(upDir, { recursive: true, mode: 0o700 });
+
+  void gateway.cmdState(gateway.homeRoom);
+  gateway.reply(gateway.homeRoom, "🫡 kklaw — station green. Ready for tasking.");
 
   const watcher = new InjectWatcher(INJECT_DIR, (text, filename) => gateway.injectPrompt(text, filename));
   watcher.start();
   dbg(1, `inject watcher started dir=${INJECT_DIR}`);
 
-  bot.api.config.use((prev, method, payload, signal) => {
-    if (method === "sendMessage" || method === "editMessageText") {
-      (payload as { link_preview_options?: { is_disabled?: boolean } }).link_preview_options = { is_disabled: true };
-    }
-    return prev(method, payload, signal);
+  console.log("kklaw gateway started");
+  })().catch((err) => {
+    console.error(`FATAL: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
   });
-
-  bot.start({
-    drop_pending_updates: true,
-    onStart: () => console.log("kklaw gateway started"),
-  });
-  })();
 }
