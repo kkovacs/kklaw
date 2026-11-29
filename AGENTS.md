@@ -39,7 +39,7 @@ There is no command menu in Matrix; `dispatchCommand()` recognizes the text. Eac
 | `/session` | `get_state` + `get_session_stats` | status + stats, preformatted |
 | `/last` | `get_last_assistant_text` | last assistant text as Markdown |
 | `/status` | (none) | uptime, Pi pid, streaming state |
-| `/re [n]` | (filesystem scan) → `switch_session` → `get_state` | no arg: numbered list of recent `.jsonl` sessions; `n`: switch to that entry of the last list (scans first if there is none, e.g. after a restart) |
+| `/re [n]` | (filesystem scan) → `switch_session` → `get_state` → `get_last_assistant_text` | no arg: numbered list of recent `.jsonl` sessions; `n`: switch to that entry of the last list (scans first if there is none, e.g. after a restart), then shows the last assistant message like `/last` |
 | `/name <name>` | `set_session_name` | "✏️ Named." |
 | `/model [x]` | `get_available_models` (+ `set_model`) | no arg: list; filter: matches; exact `provider/id`: switch |
 | `/think [level]` | `get_available_thinking_levels` / `set_thinking_level` | no arg: list; level: set |

@@ -186,8 +186,8 @@ Bun auto-loads `.env` from the project root (where `package.json` is), not from 
 | Command | What it does |
 |---------|--------------|
 | `/new` | Start a fresh session |
-| `/re [n]` | List recent sessions as a numbered list; `/re 3` switches to number 3 |
-| `/last` | Show last assistant message (useful after `/re`) |
+| `/re [n]` | List recent sessions as a numbered list; `/re 3` switches to number 3 and shows its last assistant message |
+| `/last` | Show last assistant message (`/re` already shows it) |
 | `/name <name>` | Name the current session |
 | `/del` | Delete the current session and start fresh |
 | `/model [filter]` | List all available LLMs, or filter; `/model provider/id` switches |

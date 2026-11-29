@@ -236,7 +236,7 @@ describe("slash commands and !bash", () => {
       { path: "/s/b.jsonl", id: "b", created: "2026-01-02T11:00:00Z", mtime: 1 },
     ];
     const withSessions = () => {
-      const t = setup();
+      const t = setup((c) => c.type === "get_last_assistant_text" ? { data: { text: "bye" } } : undefined);
       const st = { scans: 0 };
       t.gateway.scanRecentSessions = () => {
         st.scans++;
@@ -266,6 +266,14 @@ describe("slash commands and !bash", () => {
       await settle();
       expect(piCommands).toContainEqual({ type: "switch_session", sessionPath: "/s/a.jsonl" });
       expect(st.scans).toBe(1);
+    });
+
+    it("/re <n> ends with the last assistant message, as /last would show it", async () => {
+      const { gateway, sent, piCommands } = withSessions();
+      await gateway.handleMessage(ROOM, "$m", "/re 1");
+      await settle();
+      expect(piCommands.at(-1)).toEqual({ type: "get_last_assistant_text" });
+      expect(sent().at(-1)).toBe("bye");
     });
   });
 

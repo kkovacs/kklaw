@@ -497,6 +497,7 @@ export class Gateway {
       return;
     }
     await this.cmdState(roomId);
+    await this.cmdLast(roomId); // show where we left off (reuses /last)
   }
 
   // ------------------------------------------------------------
