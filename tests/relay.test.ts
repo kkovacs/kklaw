@@ -5,7 +5,7 @@ describe("createRelay", () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); });
 
-  it("accumulates text deltas and edits after debounce", () => {
+  it("sends the first delta at once (no lag before the reply appears), then debounces", () => {
     const edits: string[] = [];
     const relay = createRelay({
       edit: (text) => { edits.push(text); return Promise.resolve(); },
@@ -13,14 +13,15 @@ describe("createRelay", () => {
     });
 
     relay.onDelta("hello");
-    relay.onDelta(" world");
-    expect(edits).toEqual([]); // not yet
+    expect(edits).toEqual(["hello"]); // immediately
 
+    relay.onDelta(" world");
+    expect(edits).toEqual(["hello"]); // debounced
     vi.advanceTimersByTime(60);
-    expect(edits).toEqual(["hello world"]);
+    expect(edits).toEqual(["hello", "hello world"]);
   });
 
-  it("debounces multiple edits into one", () => {
+  it("debounces later edits into one", () => {
     const edits: string[] = [];
     const relay = createRelay({
       edit: (text) => { edits.push(text); return Promise.resolve(); },
@@ -33,29 +34,27 @@ describe("createRelay", () => {
     vi.advanceTimersByTime(10);
     relay.onDelta("c");
     vi.advanceTimersByTime(10);
-    expect(edits).toEqual([]);
+    expect(edits).toEqual(["a"]);
 
     vi.advanceTimersByTime(30);
-    expect(edits).toEqual(["abc"]);
+    expect(edits).toEqual(["a", "abc"]);
   });
 
-  it("onDone flushes immediately and clears buffer", async () => {
-    const edits: string[] = [];
+  it("onDone flushes immediately as the final edit and clears buffer; the next message starts fresh", async () => {
+    const edits: [string, boolean | undefined][] = [];
     const relay = createRelay({
-      edit: async (text) => edits.push(text),
+      edit: async (text, isFinal) => edits.push([text, isFinal]),
       debounceMs: 9999, // never fires during test
     });
 
-    relay.onDelta("final text");
-    expect(edits).toEqual([]);
-
+    relay.onDelta("first");
+    relay.onDelta(" more"); // debounced: still pending
     await relay.onDone();
-    expect(edits).toEqual(["final text"]);
+    expect(edits).toEqual([["first", undefined], ["first more", true]]);
 
-    // After onDone, buffer is cleared; new deltas start fresh
-    relay.onDelta("new");
+    relay.onDelta("new"); // a new message: first delta goes out at once again
     await relay.onDone();
-    expect(edits).toEqual(["final text", "new"]);
+    expect(edits.slice(2)).toEqual([["new", undefined], ["new", true]]);
   });
 
   it("logs via optional log callback", async () => {
@@ -67,11 +66,13 @@ describe("createRelay", () => {
     });
 
     relay.onDelta("x");
-    expect(logs.length).toBe(1);
-    expect(logs[0]).toContain("scheduling edit");
+    relay.onDelta("y");
+    expect(logs.length).toBe(2);
+    expect(logs[0]).toContain("first edit");
+    expect(logs[1]).toContain("scheduling edit");
 
     await relay.onDone();
-    expect(logs.length).toBe(2);
-    expect(logs[1]).toContain("final edit");
+    expect(logs.length).toBe(3);
+    expect(logs[2]).toContain("final edit");
   });
 });

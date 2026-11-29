@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterAll } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { Gateway } from "../index";
+import { Gateway, createEditor } from "../index";
 import { MAX_BYTES } from "../matrix";
 import type { PiResponse } from "../pi-client";
 import type { SessionInfo } from "../sessions";
@@ -37,14 +37,14 @@ const assistantStart = { type: "message_start", message: { role: "assistant" } }
 const delta = (d: string) => ({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: d } });
 
 describe("streaming a reply", () => {
-  it("replays a recorded pi run: placeholder, then final text as Markdown edit, then idle", async () => {
+  it("replays a recorded pi run: one Markdown reply message, no placeholder, then idle", async () => {
     const { gateway, calls } = setup();
     await gateway.startPiSession(ROOM, "Hello robot!");
     for (const line of loadFixtureLines("hello-robot.jsonl")) await feed(gateway, JSON.parse(line));
     await feed(gateway, { type: "agent_settled" }); // fixture predates agent_settled
-    expect(calls[0]).toEqual(["send", ROOM, "🤔 _Thinking…_", "md"]);
+    expect(calls.filter((c) => c[0] === "send")).toHaveLength(1); // one reply message, created at once...
     const last = calls.filter((c) => c[0] === "edit").at(-1)!;
-    expect(last[2]).toBe("$e1"); // edits the placeholder in place
+    expect(last[2]).toBe("$e1"); // ...and finished by editing that same message
     expect(last[3]).toStartWith("\n\nHello! I'm here to help with your kklaw project");
     expect(last[3]).toEndWith("Just let me know what you need!");
     expect(last[4]).toBe("md");
@@ -66,21 +66,32 @@ describe("streaming a reply", () => {
     expect(parts.join("\n").trimEnd()).toBe(text.trimEnd());
   });
 
-  it("shows a pi error in the placeholder, exactly once, when no text was produced", async () => {
+  it("shows a pi error as a message, exactly once, when no text was produced", async () => {
     const { gateway, calls } = setup();
     await gateway.startPiSession(ROOM, "go");
     await feed(gateway, assistantStart,
       { type: "message_end", message: { stopReason: "error", errorMessage: "boom" } },
       { type: "agent_end", messages: [{ stopReason: "error", errorMessage: "boom" }] });
     const errors = calls.filter((c) => JSON.stringify(c).includes("Error: boom"));
-    expect(errors).toEqual([["edit", ROOM, "$e1", "❌ Error: boom", undefined]]);
+    expect(errors).toEqual([["send", ROOM, "❌ Error: boom", undefined]]);
   });
 
-  it("deletes the placeholder of a tool-call-only message", async () => {
+  it("a tool-call-only message creates no chat message at all (no 'Message deleted' tombstones)", async () => {
     const { gateway, calls } = setup();
     await gateway.startPiSession(ROOM, "go");
     await feed(gateway, assistantStart, { type: "message_end", message: {} });
-    expect(calls).toContainEqual(["del", ROOM, "$e1"]);
+    expect(calls).toEqual([]);
+  });
+
+  it("sends a second assistant message as a new chat message, not an edit of the first", async () => {
+    const { gateway, calls } = setup();
+    await gateway.startPiSession(ROOM, "go");
+    await feed(gateway, assistantStart, delta("one"), { type: "message_end", message: {} },
+      assistantStart, delta("two"), { type: "message_end", message: {} });
+    expect(calls.map((c) => c.slice(0, 4))).toEqual([
+      ["send", ROOM, "one", "md"], ["edit", ROOM, "$e1", "one"],
+      ["send", ROOM, "two", "md"], ["edit", ROOM, "$e2", "two"], // a new message, not an edit of $e1
+    ]);
   });
 
   it("shows tool calls as 🔧 then ✅ edit, plus a summary at agent_end", async () => {
@@ -110,6 +121,27 @@ describe("streaming a reply", () => {
     await feed(gateway, { type: "turn_start" }, { type: "turn_start" });
     expect(typings()).toBe(1);
   });
+
+  it("turns typing off when the run settles, and again allows it for the next run", async () => {
+    const { gateway, calls, typings } = setup();
+    await gateway.startPiSession(ROOM, "go");
+    await feed(gateway, { type: "turn_start" });
+    expect(calls).toEqual([]);
+    await feed(gateway, { type: "agent_end", messages: [] }, { type: "agent_settled" });
+    expect(calls).toEqual([["typing off", ROOM]]);
+    await gateway.startPiSession(ROOM, "again");
+    await feed(gateway, { type: "turn_start" });
+    expect(typings()).toBe(2); // cooldown was reset
+    gateway.resetSession("test"); // /new while working: also off
+    expect(calls).toEqual([["typing off", ROOM], ["typing off", ROOM]]);
+  });
+
+  it("does not send typing off when typing was never on", async () => {
+    const { gateway, calls } = setup();
+    await gateway.startPiSession(ROOM, "go");
+    await feed(gateway, { type: "agent_settled" });
+    expect(calls).toEqual([]);
+  });
 });
 
 describe("routing incoming messages", () => {
@@ -120,12 +152,14 @@ describe("routing incoming messages", () => {
     expect(gateway.accepts("@me:x", "!other:x")).toBe(false);
   });
 
-  it("idle: starts a prompt", async () => {
-    const { gateway, piCommands } = setup();
+  it("idle: starts a prompt, with no reaction (typing is the working signal)", async () => {
+    const { gateway, calls, piCommands } = setup();
     await gateway.handleMessage(ROOM, "$m1", "hello pi");
     expect(piCommands).toEqual([{ type: "prompt", message: "hello pi" }]);
     expect(gateway.piStreaming).toBe(true);
     expect(gateway.currentChatId).toBe(ROOM);
+    await settle();
+    expect(calls).toEqual([]);
   });
 
   it("busy: steers and reacts 👀", async () => {
@@ -345,5 +379,16 @@ describe("outbox: files pi sends to the user", () => {
     await t.gateway.sendOutbox(join(dir, "notes.txt"), "notes.txt");
     expect(t.sent().at(-1)).toContain("❌ couldn't send notes.txt: 413 M_TOO_LARGE");
     expect(t.piCommands).toEqual([]);
+  });
+});
+
+describe("createEditor", () => {
+  it("creates the message on the first edit and edits it afterwards, even if the first send is slow", async () => {
+    const { api, calls } = fakeApi();
+    const slow = api.send;
+    api.send = async (...a) => { await Bun.sleep(30); return slow(...a); };
+    const ed = createEditor(api, ROOM);
+    await Promise.all([ed.edit("par"), ed.edit("partial text", true)]); // final edit races the first send
+    expect(calls.map((c) => c.slice(0, 4))).toEqual([["send", ROOM, "par", "md"], ["edit", ROOM, "$e1", "partial text"]]);
   });
 });

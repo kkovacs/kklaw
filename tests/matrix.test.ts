@@ -26,6 +26,27 @@ function stub(handler: (r: Req) => [number, unknown]): Req[] {
 }
 const client = (token = "tok") => Object.assign(new MatrixClient("https://hs.example/"), { token, userId: "@bot:hs" });
 
+describe("typing", () => {
+  it("turns on with a timeout, and off without one", async () => {
+    const reqs = stub(() => [200, {}]);
+    await client().typing("!r:hs");
+    await client().typing("!r:hs", false);
+    expect(reqs.map((r) => [r.method, r.path, r.body])).toEqual([
+      ["PUT", "/rooms/!r%3Ahs/typing/%40bot%3Ahs", { typing: true, timeout: 120000 }],
+      ["PUT", "/rooms/!r%3Ahs/typing/%40bot%3Ahs", { typing: false }],
+    ]);
+  });
+});
+
+describe("react", () => {
+  it("annotates the event with the emoji", async () => {
+    const reqs = stub(() => [200, { event_id: "$reaction" }]);
+    await client().react("!r:hs", "$msg", "👀");
+    expect(reqs[0]!.path).toContain("/send/m.reaction/");
+    expect(reqs[0]!.body).toEqual({ "m.relates_to": { rel_type: "m.annotation", event_id: "$msg", key: "👀" } });
+  });
+});
+
 describe("sendFile", () => {
   it("uploads the raw bytes, then posts image/audio/video as their msgtype and the rest as m.file", async () => {
     const reqs = stub((r) => r.path.includes("/upload") ? [200, { content_uri: "mxc://hs/up1" }] : [200, { event_id: "$x" }]);

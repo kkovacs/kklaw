@@ -116,12 +116,24 @@ function toolArgPreview(toolName: string, args: Record<string, unknown> | undefi
 // place. Text longer than one event allows is shown cut during streaming, and
 // split into follow-up messages on the final edit. XXX: a split can cut a
 // Markdown code fence in half.
-function createEditor(api: ChatApi, roomId: string, firstId: string) {
+// One reply message: created by the first edit() (a turn with no text, e.g. only tool
+// calls, never creates one), edited in place afterwards. Calls are serialized so the
+// final edit can't race the first send and create a second message.
+export function createEditor(api: ChatApi, roomId: string) {
+  let id = "";
+  let last: Promise<unknown> = Promise.resolve();
+  const step = async (full: string, isFinal?: boolean) => {
+    const [head, ...rest] = splitText(full);
+    const text = rest.length && !isFinal ? head + " …" : head!;
+    if (id) await api.edit(roomId, id, text, "md");
+    else id = await api.send(roomId, text, "md");
+    if (isFinal) for (const chunk of rest) await api.send(roomId, chunk, "md");
+  };
   return {
-    async edit(full: string, isFinal?: boolean): Promise<void> {
-      const [head, ...rest] = splitText(full);
-      await api.edit(roomId, firstId, rest.length && !isFinal ? head + " …" : head!, "md");
-      if (isFinal) for (const chunk of rest) await api.send(roomId, chunk, "md");
+    edit(full: string, isFinal?: boolean): Promise<void> {
+      const run = last.then(() => step(full, isFinal));
+      last = run.catch(() => {});
+      return run;
     },
   };
 }
@@ -135,7 +147,6 @@ export class Gateway {
   piStreaming = false;
   currentRelay: Relay | null = null;
   currentChatId = "";           // room id of the running prompt, "" when idle
-  currentPlaceholderMessageId = ""; // event id, "" when none
   toolMessages: Map<string, { msgId: string; startText: string }> = new Map();
   lastPiError?: string;
   piErrorSent = false;
@@ -202,15 +213,7 @@ export class Gateway {
           await this.currentRelay.onDone();
           this.currentRelay = null;
         }
-        let placeholderId: string;
-        try {
-          placeholderId = await this.api.send(this.currentChatId, "🤔 _Thinking…_", "md");
-        } catch (err) {
-          console.error(`[matrix] failed to send message (room=${this.currentChatId}): ${err instanceof Error ? err.message : String(err)}`);
-          return;
-        }
-        this.currentPlaceholderMessageId = placeholderId;
-        const editor = createEditor(this.api, this.currentChatId, placeholderId);
+        const editor = createEditor(this.api, this.currentChatId);
         this.currentRelay = createRelay({
           edit: (buf, isFinal) =>
             editor.edit(buf, isFinal).catch((err: Error) =>
@@ -236,10 +239,6 @@ export class Gateway {
         const hadContent = await this.currentRelay.onDone();
         if (!hadContent && this.lastPiError && this.currentChatId && !this.piErrorSent) {
           await this.surfaceError(this.currentChatId, this.lastPiError);
-        } else if (!hadContent && this.currentChatId && this.currentPlaceholderMessageId) {
-          this.api.del(this.currentChatId, this.currentPlaceholderMessageId).catch((err: Error) => {
-            dbg(1, `[matrix] delete stale placeholder failed: ${err.message}`);
-          });
         }
         this.currentRelay = null;
       }
@@ -291,8 +290,8 @@ export class Gateway {
     if (type === "agent_settled") {
       dbg(1, `agent_settled`);
       this.piStreaming = false;
+      this.stopTyping(this.currentChatId);
       this.currentChatId = "";
-      this.currentPlaceholderMessageId = "";
       return;
     }
 
@@ -348,15 +347,10 @@ export class Gateway {
     dbg(1, `unhandled pi event type: ${type}`);
   };
 
-  // Shows an error in the placeholder (or a new message if there is none).
-  // Called by handlePiEvent on message_end and agent_end; piErrorSent keeps it to once.
+  // Shows an error as a new message. Called by handlePiEvent on message_end and agent_end; piErrorSent keeps it to once.
   async surfaceError(roomId: string, error: string): Promise<void> {
     try {
-      if (this.currentPlaceholderMessageId) {
-        await this.api.edit(roomId, this.currentPlaceholderMessageId, `❌ Error: ${error}`);
-      } else {
-        this.currentPlaceholderMessageId = await this.api.send(roomId, `❌ Error: ${error}`);
-      }
+      await this.api.send(roomId, `❌ Error: ${error}`);
       this.piErrorSent = true;
     } catch (err) {
       console.error(`[matrix] error message failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -394,6 +388,14 @@ export class Gateway {
     );
   }
 
+  // The run is over: turn the typing indicator off (left alone, Synapse keeps showing
+  // "typing…" for 10+ s after the reply is complete).
+  stopTyping(roomId: string): void {
+    if (!roomId || !this.lastTypingSent) return;
+    this.lastTypingSent = 0; // the next run's first event shows typing again
+    this.api.typing(roomId, false).catch((err: Error) => console.error(`[matrix] typing off failed: ${err.message}`));
+  }
+
   // Resolves after pi's prompt response (preflight), not after the run.
   // Also called by steerPi() while a run may still be going (rejected steer,
   // e.g. an extension command like /undo, which pi refuses to queue): then the
@@ -406,7 +408,6 @@ export class Gateway {
     if (!busy) {
       this.lastPiError = undefined;
       this.piErrorSent = false;
-      this.currentPlaceholderMessageId = "";
       this.toolMessages.clear();
     }
 
@@ -466,8 +467,8 @@ export class Gateway {
     this.piStreaming = false;
     this.turnToolCounts.clear();
     this.toolMessages.clear();
+    this.stopTyping(this.currentChatId);
     this.currentChatId = "";
-    this.currentPlaceholderMessageId = "";
     this.lastPiError = undefined;
     this.piErrorSent = false;
     this.currentSessionId = null;

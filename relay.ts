@@ -13,6 +13,7 @@ export function createRelay(opts: {
 }): Relay {
   let buf = '';
   let editTimer: ReturnType<typeof setTimeout> | null = null;
+  let started = false; // the first delta of a message is sent at once, the rest debounced
   const debounceMs = opts.debounceMs ?? 600;
 
   function doEdit(): void {
@@ -34,6 +35,12 @@ export function createRelay(opts: {
   return {
     onDelta(text: string): void {
       buf += text;
+      if (!started) {
+        started = true;
+        opts.log?.("first edit now (no debounce)");
+        doEdit();
+        return;
+      }
       scheduleEdit();
     },
     async onDone(): Promise<boolean> {
@@ -48,6 +55,7 @@ export function createRelay(opts: {
       opts.log?.(`final edit len=${buf.length}`);
       await opts.edit(buf, true).catch(() => {});
       buf = '';
+      started = false;
       return true;
     },
     cancel(): void {
@@ -56,6 +64,7 @@ export function createRelay(opts: {
         editTimer = null;
       }
       buf = '';
+      started = false;
     },
   };
 }

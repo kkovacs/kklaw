@@ -18,11 +18,15 @@ export interface ChatApi {
   send(roomId: string, text: string, fmt?: Fmt): Promise<string>; // returns first event id
   edit(roomId: string, eventId: string, text: string, fmt?: Fmt): Promise<void>;
   del(roomId: string, eventId: string): Promise<void>;
-  typing(roomId: string): Promise<void>;
+  typing(roomId: string, on?: boolean): Promise<void>; // on (default) or off
   react(roomId: string, eventId: string, emoji: string): Promise<void>;
   download(mxc: string, maxBytes: number): Promise<Buffer>; // attachment from the user
   sendFile(roomId: string, name: string, bytes: Buffer, mime: string): Promise<void>; // attachment to the user
 }
+
+// Synapse's maximum. Long, because the indicator is turned off explicitly when the run
+// ends (see Gateway.stopTyping); only a crash leaves it up, until this expires.
+export const TYPING_MS = 120000;
 
 export class MatrixError extends Error {
   constructor(public status: number, public errcode: string, message: string) {
@@ -306,8 +310,8 @@ export class MatrixClient implements ChatApi {
     await this.call("PUT", `/rooms/${encodeURIComponent(roomId)}/redact/${encodeURIComponent(eventId)}/${crypto.randomUUID()}`, {});
   }
 
-  async typing(roomId: string): Promise<void> {
-    await this.call("PUT", `/rooms/${encodeURIComponent(roomId)}/typing/${encodeURIComponent(this.userId)}`, { typing: true, timeout: 8000 });
+  async typing(roomId: string, on = true): Promise<void> {
+    await this.call("PUT", `/rooms/${encodeURIComponent(roomId)}/typing/${encodeURIComponent(this.userId)}`, on ? { typing: true, timeout: TYPING_MS } : { typing: false });
   }
 
   async react(roomId: string, eventId: string, emoji: string): Promise<void> {
