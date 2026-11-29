@@ -29,7 +29,7 @@ describe("scanSessions", () => {
     expect(scanSessions(join(dir, "missing"), 5)).toEqual([]);
   });
 
-  it("formats dates for the /resume list", () => {
+  it("formats dates for the /re list", () => {
     expect(formatSessionDate("2026-01-02T03:04:05Z")).toBe("2026-01-02 03:04");
   });
 });

@@ -1,4 +1,4 @@
-// sessions.ts — session file scanning for /resume command
+// sessions.ts — session file scanning for /re command
 // Called by Gateway.scanRecentSessions() in index.ts
 
 import { readdirSync, statSync, readFileSync } from "node:fs";

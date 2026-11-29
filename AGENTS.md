@@ -39,16 +39,16 @@ There is no command menu in Matrix; `dispatchCommand()` recognizes the text. Eac
 | `/session` | `get_state` + `get_session_stats` | status + stats, preformatted |
 | `/last` | `get_last_assistant_text` | last assistant text as Markdown |
 | `/status` | (none) | uptime, Pi pid, streaming state |
-| `/resume [n]` | (filesystem scan) → `switch_session` → `get_state` | no arg: numbered list of recent `.jsonl` sessions; `n`: switch to that entry of the last list (scans first if there is none, e.g. after a restart) |
+| `/re [n]` | (filesystem scan) → `switch_session` → `get_state` | no arg: numbered list of recent `.jsonl` sessions; `n`: switch to that entry of the last list (scans first if there is none, e.g. after a restart) |
 | `/name <name>` | `set_session_name` | "✏️ Named." |
 | `/model [x]` | `get_available_models` (+ `set_model`) | no arg: list; filter: matches; exact `provider/id`: switch |
 | `/think [level]` | `get_available_thinking_levels` / `set_thinking_level` | no arg: list; level: set |
 | `/compact [focus]` | `compact` | tokens before / estimated after |
-| `/delete` | `new_session` → `get_state` | unlinks the stored session file, starts a new one |
+| `/del` | `new_session` → `get_state` | unlinks the stored session file, starts a new one |
 | `/quit` | (none) | replies, then `process.exit(0)` |
 | `!command` / `!!command` | `bash` | output in a preformatted message; `!!` sets `excludeFromContext` |
 
-Every `get_state` response stores `sessionId` in `Gateway.currentSessionId`, so `/delete` needs no roundtrip.
+Every `get_state` response stores `sessionId` in `Gateway.currentSessionId`, so `/del` needs no roundtrip.
 
 ## Key design decisions
 
@@ -82,7 +82,7 @@ Every `get_state` response stores `sessionId` in `Gateway.currentSessionId`, so 
 - No E2EE
 - Extension UI dialogs (`select`, `confirm`, `input`, `editor`) and `setStatus`/`setWidget`/`setTitle`/`set_editor_text` not forwarded (only `notify` is)
 - Unauthorized senders are silently ignored (no rejection reply)
-- `/resume` shows the 12 most recent sessions; no pagination
+- `/re` shows the 12 most recent sessions; no pagination
 - Code fences can be cut by the text split
 
 ## Pi/provider gotcha

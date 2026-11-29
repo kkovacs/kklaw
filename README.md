@@ -74,12 +74,12 @@ For example, juggling multiple sessions:
  Agent: 300 feet = 0.09144 km (or about 91.4 meters).
   User: And in NM?
  Agent: 300 feet = 0.0494 NM (nautical miles).
-  User: /delete                    ← nuke this session, it was just a calculator
-  User: /resume 2                  ← pick "evil plan" from the numbered list
+  User: /del                       ← nuke this session, it was just a calculator
+  User: /re 2                      ← pick "evil plan" from the numbered list
 ── Session "evil plan" (resumed) ──
   User: Yes, proceed with the evil plan.
  Agent: Aye aye, sir! 🫡
-  User: /resume 3                  ← pick "groceries" from the numbered list
+  User: /re 3                      ← pick "groceries" from the numbered list
 ── Session "groceries" (resumed) ──
   User: Also, add 2 kgs of garlic to the list.
  Agent: As you wish, my love. 💕
@@ -186,10 +186,10 @@ Bun auto-loads `.env` from the project root (where `package.json` is), not from 
 | Command | What it does |
 |---------|--------------|
 | `/new` | Start a fresh session |
-| `/resume [n]` | List recent sessions as a numbered list; `/resume 3` switches to number 3 |
-| `/last` | Show last assistant message (useful after `/resume`) |
+| `/re [n]` | List recent sessions as a numbered list; `/re 3` switches to number 3 |
+| `/last` | Show last assistant message (useful after `/re`) |
 | `/name <name>` | Name the current session |
-| `/delete` | Delete the current session and start fresh |
+| `/del` | Delete the current session and start fresh |
 | `/model [filter]` | List all available LLMs, or filter; `/model provider/id` switches |
 | `/think [level]` | List thinking levels, or set one |
 | `/status` | Show `kklaw` uptime, Pi pid, streaming state, queue |

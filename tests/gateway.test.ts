@@ -230,7 +230,7 @@ describe("slash commands and !bash", () => {
     expect(calls).toContainEqual(["send", ROOM, "Exit code: 0\n\nhi\n", "pre"]);
   });
 
-  describe("/resume", () => {
+  describe("/re", () => {
     const sessions: SessionInfo[] = [
       { path: "/s/a.jsonl", id: "a", created: "2026-01-01T10:00:00Z", name: "alpha", mtime: 2 },
       { path: "/s/b.jsonl", id: "b", created: "2026-01-02T11:00:00Z", mtime: 1 },
@@ -246,23 +246,23 @@ describe("slash commands and !bash", () => {
       return { ...t, st };
     };
 
-    it("lists numbered sessions; /resume <n> then switches to that one without rescanning", async () => {
+    it("lists numbered sessions; /re <n> then switches to that one without rescanning", async () => {
       const { gateway, sent, piCommands, st } = withSessions();
-      await gateway.handleMessage(ROOM, "$m", "/resume");
+      await gateway.handleMessage(ROOM, "$m", "/re");
       await settle();
       expect(sent()[0]).toContain("1. 2026-01-01 10:00 - alpha\n2. 2026-01-02 11:00 - b");
-      await gateway.handleMessage(ROOM, "$m", "/resume 2");
+      await gateway.handleMessage(ROOM, "$m", "/re 2");
       await settle();
       expect(piCommands).toContainEqual({ type: "switch_session", sessionPath: "/s/b.jsonl" });
-      await gateway.handleMessage(ROOM, "$m", "/resume 9");
+      await gateway.handleMessage(ROOM, "$m", "/re 9");
       await settle();
       expect(sent().at(-1)).toContain("No such number");
       expect(st.scans).toBe(1); // a rescan could reorder the list under the user
     });
 
-    it("/resume <n> works as the very first command (e.g. after a restart)", async () => {
+    it("/re <n> works as the very first command (e.g. after a restart)", async () => {
       const { gateway, piCommands, st } = withSessions();
-      await gateway.handleMessage(ROOM, "$m", "/resume 1");
+      await gateway.handleMessage(ROOM, "$m", "/re 1");
       await settle();
       expect(piCommands).toContainEqual({ type: "switch_session", sessionPath: "/s/a.jsonl" });
       expect(st.scans).toBe(1);

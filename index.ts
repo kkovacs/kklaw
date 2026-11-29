@@ -506,7 +506,7 @@ export class Gateway {
   // delay a following /abort.
   // ------------------------------------------------------------
 
-  // Also called after /new, /delete, /resume and at startup
+  // Also called after /new, /del, /re and at startup
   async cmdState(roomId: string): Promise<void> {
     const resp = await this.requestPi({ type: "get_state" });
     if (!resp.success) {
@@ -529,7 +529,7 @@ export class Gateway {
     await this.cmdState(roomId);
   }
 
-  async cmdDelete(roomId: string): Promise<void> {
+  async cmdDel(roomId: string): Promise<void> {
     const sessionId = this.currentSessionId;
     if (sessionId) {
       try {
@@ -553,7 +553,7 @@ export class Gateway {
       console.error("[delete] no current session ID to delete");
     }
 
-    this.resetSession("/delete");
+    this.resetSession("/del");
     const resp = await this.requestPi({ type: "new_session" });
     if (!resp.success) {
       await this.reply(roomId, `❌ New session failed: ${resp.error ?? "unknown error"}`);
@@ -563,8 +563,8 @@ export class Gateway {
     await this.cmdState(roomId);
   }
 
-  // /resume lists recent sessions; /resume <n> switches (replaces Telegram's inline keyboard)
-  async cmdResume(roomId: string, arg: string): Promise<void> {
+  // /re lists recent sessions; /re <n> switches (replaces Telegram's inline keyboard)
+  async cmdRe(roomId: string, arg: string): Promise<void> {
     if (!arg) {
       const sessions = this.scanRecentSessions();
       if (sessions.length === 0) {
@@ -573,15 +573,15 @@ export class Gateway {
       }
       const lines = sessions.map((s, i) =>
         `${i + 1}. ${formatSessionDate(s.created)} - ${s.name ?? s.id.slice(-12)}`);
-      await this.reply(roomId, `📋 Resume a session with /resume <n>:\n\n${lines.join("\n")}`, "pre");
+      await this.reply(roomId, `📋 Resume a session with /re <n>:\n\n${lines.join("\n")}`, "pre");
       return;
     }
-    // Use the list /resume showed (Map keeps scan order): rescanning could reorder it under the user.
+    // Use the list /re showed (Map keeps scan order): rescanning could reorder it under the user.
     // Scan only if there is none yet, e.g. after a restart.
     if (this.sessionPicker.size === 0) this.scanRecentSessions();
     const info = [...this.sessionPicker.values()][parseInt(arg, 10) - 1];
     if (!info) {
-      await this.reply(roomId, "❌ No such number. Run /resume for the list.");
+      await this.reply(roomId, "❌ No such number. Run /re for the list.");
       return;
     }
     await this.reply(roomId, `📋 Resuming session: ${formatSessionDate(info.created)} - ${info.name ?? info.id.slice(-12)}`);
@@ -694,8 +694,8 @@ export class Gateway {
       case "status": void this.showDaemonStatus(roomId); return true;
       case "session": void this.cmdSession(roomId); return true;
       case "last": void this.cmdLast(roomId); return true;
-      case "delete": void this.cmdDelete(roomId); return true;
-      case "resume": void this.cmdResume(roomId, arg); return true;
+      case "del": void this.cmdDel(roomId); return true;
+      case "re": void this.cmdRe(roomId, arg); return true;
       case "model": void this.cmdModels(roomId, arg || undefined); return true;
       case "compact": void this.cmdCompact(roomId, arg || undefined); return true;
       case "name":
