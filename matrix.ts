@@ -1,5 +1,5 @@
 // matrix.ts — minimal Matrix client-server API client (fetch only, no SDK):
-// login (cached token), /sync loop, send/edit/redact/react/typing.
+// login (cached token), /sync loop, send/edit/react/typing.
 // Unencrypted rooms only. XXX: no E2EE (decided: private server, v1).
 // Callers: index.ts (Gateway uses ChatApi; main wiring uses login/startSync).
 
@@ -17,7 +17,6 @@ export type Fmt = "md" | "pre" | undefined;
 export interface ChatApi {
   send(roomId: string, text: string, fmt?: Fmt): Promise<string>; // returns first event id
   edit(roomId: string, eventId: string, text: string, fmt?: Fmt): Promise<void>;
-  del(roomId: string, eventId: string): Promise<void>;
   typing(roomId: string, on?: boolean): Promise<void>; // on (default) or off
   react(roomId: string, eventId: string, emoji: string): Promise<void>;
   download(mxc: string, maxBytes: number): Promise<Buffer>; // attachment from the user
@@ -26,7 +25,7 @@ export interface ChatApi {
 
 // Synapse's maximum. The gateway turns typing on at run start and off at its end; only a
 // crash (or a run with no message for this long) leaves it differently.
-export const TYPING_MS = 120000;
+const TYPING_MS = 120000;
 
 export class MatrixError extends Error {
   constructor(public status: number, public errcode: string, message: string) {
@@ -310,10 +309,6 @@ export class MatrixClient implements ChatApi {
       "m.relates_to": { rel_type: "m.replace", event_id: eventId },
     });
     this.reannounceTyping(roomId); // an edit hides "typing…" too (tool ✅, streamed text)
-  }
-
-  async del(roomId: string, eventId: string): Promise<void> {
-    await this.call("PUT", `/rooms/${encodeURIComponent(roomId)}/redact/${encodeURIComponent(eventId)}/${crypto.randomUUID()}`, {});
   }
 
   private putTyping(roomId: string, on: boolean): Promise<any> {

@@ -112,13 +112,12 @@ function toolArgPreview(toolName: string, args: Record<string, unknown> | undefi
   return null;
 }
 
-// Streaming editor for one assistant message: edits the placeholder event in
-// place. Text longer than one event allows is shown cut during streaming, and
-// split into follow-up messages on the final edit. XXX: a split can cut a
-// Markdown code fence in half.
-// One reply message: created by the first edit() (a turn with no text, e.g. only tool
-// calls, never creates one), edited in place afterwards. Calls are serialized so the
-// final edit can't race the first send and create a second message.
+// Streaming editor for one assistant message: created by the first edit() (a turn with
+// no text, e.g. only tool calls, never creates one), edited in place afterwards. Calls
+// are serialized so the final edit can't race the first send and create a second
+// message. Text longer than one event allows is shown cut during streaming, and split
+// into follow-up messages on the final edit. XXX: a split can cut a Markdown code fence
+// in half.
 export function createEditor(api: ChatApi, roomId: string) {
   let id = "";
   let last: Promise<unknown> = Promise.resolve();

@@ -9,9 +9,9 @@ Matrix user ──HTTPS──→ homeserver ←─/sync─ kklaw ──JSONL std
                                     ─send/edit→       ←──JSONL stdout──  pi
 ```
 
-Source files: `index.ts` (`Gateway` class + startup wiring at the bottom), `matrix.ts` (Matrix client: login with token cache, `/sync` loop, send/edit/redact/react/typing, text splitting), `relay.ts` (debounced streaming), `pi-client.ts` (subprocess + JSONL + request/response correlation), `sessions.ts` (session scanning), `inject.ts` (file-based prompt injection), `outbox.ts` (watches the outbox dir, hands settled files to `Gateway.sendOutbox()`).
+Source files: `index.ts` (`Gateway` class + startup wiring at the bottom), `matrix.ts` (Matrix client: login with token cache, `/sync` loop, send/edit/react/typing, text splitting), `relay.ts` (debounced streaming), `pi-client.ts` (subprocess + JSONL + request/response correlation), `sessions.ts` (session scanning), `inject.ts` (file-based prompt injection), `outbox.ts` (watches the outbox dir, hands settled files to `Gateway.sendOutbox()`).
 
-`Gateway` talks to the `ChatApi` interface from `matrix.ts` (`send`, `edit`, `del`, `typing`, `react`, `download`, `sendFile`), so tests use a recording fake. Ids are strings: room ids and event ids; `""` means "none".
+`Gateway` talks to the `ChatApi` interface from `matrix.ts` (`send`, `edit`, `typing`, `react`, `download`, `sendFile`), so tests use a recording fake. Ids are strings: room ids and event ids; `""` means "none".
 
 ## Pipeline
 

@@ -21,7 +21,6 @@ export function fakeApi(): { api: ChatApi; calls: Call[]; typings: () => number;
   const api: ChatApi = {
     send: async (room, text, fmt) => { calls.push(["send", room, text, fmt]); return `$e${++n}`; },
     edit: async (room, id, text, fmt) => { calls.push(["edit", room, id, text, fmt]); },
-    del: async (room, id) => { calls.push(["del", room, id]); },
     typing: async (room, on = true) => { if (on) typings++; else calls.push(["typing off", room]); },
     react: async (room, id, emoji) => { calls.push(["react", room, id, emoji]); },
     sendFile: async (room, name, bytes, mime) => { calls.push(["sendFile", room, name, bytes.toString(), mime]); },
