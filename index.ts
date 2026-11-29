@@ -151,7 +151,7 @@ export class Gateway {
   lastPiError?: string;
   piErrorSent = false;
   turnToolCounts: Map<string, number> = new Map();
-  lastTypingSent = 0;
+  typingOn = false;
   currentSessionId: string | null = null;
   sessionPicker: Map<string, SessionInfo> = new Map();
   allowedUser: string;
@@ -178,10 +178,6 @@ export class Gateway {
     if (verbosity >= 3) {
       flushDots();
       console.error(`[pi] event JSON: ${JSON.stringify(event)}`);
-    }
-
-    if (type !== "response" && type !== "agent_end" && type !== "agent_settled" && this.currentChatId) {
-      this.sendTyping(this.currentChatId);
     }
 
     // Responses to requestPi() are consumed by pi-client; anything left here
@@ -357,14 +353,11 @@ export class Gateway {
     }
   }
 
-  sendTyping(roomId: string): void {
-    const now = Date.now();
-    if (now - this.lastTypingSent < 4000) return;
-    this.lastTypingSent = now;
-    dbg(1, `typing → ${roomId}`);
-    this.api.typing(roomId).catch((err: Error) => {
-      console.error(`[matrix] typing failed: ${err.message}`);
-    });
+  // "typing…" for the length of a run: on at the start, off at the end. In between, the
+  // client re-announces it after each message it posts (see MatrixClient.reannounceTyping).
+  startTyping(roomId: string): void {
+    this.typingOn = true;
+    this.api.typing(roomId).catch((err: Error) => console.error(`[matrix] typing failed: ${err.message}`));
   }
 
   // Sends a command to pi and resolves with its response (never rejects).
@@ -388,11 +381,10 @@ export class Gateway {
     );
   }
 
-  // The run is over: turn the typing indicator off (left alone, Synapse keeps showing
-  // "typing…" for 10+ s after the reply is complete).
+  // The run is over: turn the indicator off (left alone, it would stay up until it expires).
   stopTyping(roomId: string): void {
-    if (!roomId || !this.lastTypingSent) return;
-    this.lastTypingSent = 0; // the next run's first event shows typing again
+    if (!this.typingOn) return;
+    this.typingOn = false;
     this.api.typing(roomId, false).catch((err: Error) => console.error(`[matrix] typing off failed: ${err.message}`));
   }
 
@@ -409,6 +401,7 @@ export class Gateway {
       this.lastPiError = undefined;
       this.piErrorSent = false;
       this.toolMessages.clear();
+      this.startTyping(roomId);
     }
 
     const resp = await this.requestPi({ type: "prompt", message: text });
@@ -423,6 +416,7 @@ export class Gateway {
     if (!busy) {
       this.piStreaming = false;
       this.currentChatId = "";
+      this.stopTyping(roomId);
     }
     if (!resp.success) await this.reply(roomId, `❌ ${resp.error ?? "Prompt failed"}`);
   }

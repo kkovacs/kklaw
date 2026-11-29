@@ -115,32 +115,37 @@ describe("streaming a reply", () => {
     expect(sent()).toEqual(["⚠️ careful"]); // no run active: falls back to the home room
   });
 
-  it("sends the typing indicator at most once per 4s", async () => {
-    const { gateway, typings } = setup();
-    await gateway.startPiSession(ROOM, "go");
-    await feed(gateway, { type: "turn_start" }, { type: "turn_start" });
-    expect(typings()).toBe(1);
-  });
-
-  it("turns typing off when the run settles, and again allows it for the next run", async () => {
+  it("typing goes on once at run start (no heartbeat) and off once at agent_settled", async () => {
     const { gateway, calls, typings } = setup();
     await gateway.startPiSession(ROOM, "go");
-    await feed(gateway, { type: "turn_start" });
-    expect(calls).toEqual([]);
-    await feed(gateway, { type: "agent_end", messages: [] }, { type: "agent_settled" });
+    expect(typings()).toBe(1);
+    await gateway.startPiSession(ROOM, "steered fallback"); // run already going
+    await feed(gateway, { type: "turn_start" }, { type: "message_end", message: {} });
+    await Bun.sleep(30);
+    expect(typings()).toBe(1);
+    await feed(gateway, { type: "agent_settled" });
     expect(calls).toEqual([["typing off", ROOM]]);
-    await gateway.startPiSession(ROOM, "again");
-    await feed(gateway, { type: "turn_start" });
-    expect(typings()).toBe(2); // cooldown was reset
-    gateway.resetSession("test"); // /new while working: also off
-    expect(calls).toEqual([["typing off", ROOM], ["typing off", ROOM]]);
+    await feed(gateway, { type: "agent_settled" }); // already off: nothing more
+    expect(calls).toEqual([["typing off", ROOM]]);
   });
 
-  it("does not send typing off when typing was never on", async () => {
-    const { gateway, calls } = setup();
+  it("typing goes off on /new, and when no run started (extension command)", async () => {
+    const a = setup();
+    await a.gateway.startPiSession(ROOM, "go");
+    a.gateway.resetSession("test");
+    expect(a.calls).toEqual([["typing off", ROOM]]);
+
+    const b = setup((c) => c.type === "prompt" ? { data: { disposition: "handled" } } : undefined);
+    await b.gateway.startPiSession(ROOM, "/undo");
+    expect(b.calls).toEqual([["typing off", ROOM]]);
+  });
+
+  it("a new run after settle starts typing again", async () => {
+    const { gateway, typings } = setup();
     await gateway.startPiSession(ROOM, "go");
     await feed(gateway, { type: "agent_settled" });
-    expect(calls).toEqual([]);
+    await gateway.startPiSession(ROOM, "again");
+    expect(typings()).toBe(2);
   });
 });
 

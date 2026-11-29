@@ -27,14 +27,80 @@ function stub(handler: (r: Req) => [number, unknown]): Req[] {
 const client = (token = "tok") => Object.assign(new MatrixClient("https://hs.example/"), { token, userId: "@bot:hs" });
 
 describe("typing", () => {
-  it("turns on with a timeout, and off without one", async () => {
-    const reqs = stub(() => [200, {}]);
+  const TYPING = "/rooms/!r%3Ahs/typing/%40bot%3Ahs";
+  const isTyping = (r: Req) => r.path === TYPING;
+  const ok = () => [200, { event_id: "$x" }] as [number, unknown];
+
+  it("on is one request with a 120 s timeout, off is one request", async () => {
+    const reqs = stub(ok);
     await client().typing("!r:hs");
     await client().typing("!r:hs", false);
     expect(reqs.map((r) => [r.method, r.path, r.body])).toEqual([
-      ["PUT", "/rooms/!r%3Ahs/typing/%40bot%3Ahs", { typing: true, timeout: 120000 }],
-      ["PUT", "/rooms/!r%3Ahs/typing/%40bot%3Ahs", { typing: false }],
+      ["PUT", TYPING, { typing: true, timeout: 120000 }],
+      ["PUT", TYPING, { typing: false }],
     ]);
+  });
+
+  it("after a message posted while typing is on: off at once, on again a moment later", async () => {
+    const reqs = stub(ok);
+    const c = client();
+    c.retypeMs = 20;
+    await c.typing("!r:hs");
+    reqs.length = 0;
+    await c.send("!r:hs", "🔧 bash ls");
+    await Bun.sleep(5);
+    expect(reqs.filter(isTyping).map((r) => r.body)).toEqual([{ typing: false }]); // the on has not come yet
+    await Bun.sleep(40);
+    expect(reqs.filter(isTyping).map((r) => r.body)).toEqual([{ typing: false }, { typing: true, timeout: 120000 }]);
+  });
+
+  it("no typing traffic for messages when typing is off or in another room", async () => {
+    const reqs = stub(ok);
+    const c = client();
+    c.retypeMs = 10;
+    await c.send("!r:hs", "hello"); // never on
+    await c.typing("!other:hs");
+    reqs.length = 0;
+    await c.send("!r:hs", "hello");
+    await c.typing("!r:hs", false); // off, then messages
+    reqs.length = 0;
+    await c.send("!r:hs", "hello");
+    await Bun.sleep(30);
+    expect(reqs.filter((r) => r.path.includes("/typing/"))).toEqual([]);
+  });
+
+  it("an explicit off cancels the pending re-announce (no 'typing…' after the run ended)", async () => {
+    const reqs = stub(ok);
+    const c = client();
+    c.retypeMs = 20;
+    await c.typing("!r:hs");
+    await c.send("!r:hs", "last reply");
+    await c.typing("!r:hs", false);
+    reqs.length = 0;
+    await Bun.sleep(50);
+    expect(reqs.filter(isTyping)).toEqual([]);
+  });
+
+  it("edits count too (an edit hides it just like a new message)", async () => {
+    const reqs = stub(ok);
+    const c = client();
+    c.retypeMs = 10;
+    await c.typing("!r:hs");
+    reqs.length = 0;
+    await c.edit("!r:hs", "$e", "✅ bash ls");
+    await Bun.sleep(30);
+    expect(reqs.filter(isTyping).map((r) => r.body)).toEqual([{ typing: false }, { typing: true, timeout: 120000 }]);
+  });
+
+  it("files count as messages too", async () => {
+    const reqs = stub((r) => r.path.includes("/upload") ? [200, { content_uri: "mxc://hs/u" }] : ok());
+    const c = client();
+    c.retypeMs = 10;
+    await c.typing("!r:hs");
+    reqs.length = 0;
+    await c.sendFile("!r:hs", "a.txt", Buffer.from("x"), "text/plain");
+    await Bun.sleep(30);
+    expect(reqs.filter(isTyping).map((r) => r.body)).toEqual([{ typing: false }, { typing: true, timeout: 120000 }]);
   });
 });
 

@@ -24,8 +24,8 @@ export interface ChatApi {
   sendFile(roomId: string, name: string, bytes: Buffer, mime: string): Promise<void>; // attachment to the user
 }
 
-// Synapse's maximum. Long, because the indicator is turned off explicitly when the run
-// ends (see Gateway.stopTyping); only a crash leaves it up, until this expires.
+// Synapse's maximum. The gateway turns typing on at run start and off at its end; only a
+// crash (or a run with no message for this long) leaves it differently.
 export const TYPING_MS = 120000;
 
 export class MatrixError extends Error {
@@ -119,6 +119,9 @@ function content(text: string, fmt: Fmt): Record<string, unknown> {
 export class MatrixClient implements ChatApi {
   token = "";
   userId = "";
+  retypeMs = 1000; // a field so tests can shorten it
+  private typingRoom = ""; // room where typing is on ("" = off)
+  private retypeTimer: ReturnType<typeof setTimeout> | null = null;
   constructor(public base: string) {
     this.base = base.replace(/\/+$/, "");
   }
@@ -259,6 +262,7 @@ export class MatrixClient implements ChatApi {
     if (!res.ok) throw new MatrixError(res.status, json.errcode ?? "?", json.error ?? res.statusText);
     const msgtype = ({ image: "m.image", audio: "m.audio", video: "m.video" } as Record<string, string>)[mime.split("/")[0]!] ?? "m.file";
     await this.put(roomId, "m.room.message", { msgtype, body: name, url: json.content_uri, info: { mimetype: mime, size: bytes.length } });
+    this.reannounceTyping(roomId);
   }
 
   async join(roomId: string): Promise<void> {
@@ -291,6 +295,7 @@ export class MatrixClient implements ChatApi {
       const r = await this.put(roomId, "m.room.message", content(chunk, fmt));
       first ||= r.event_id;
     }
+    this.reannounceTyping(roomId);
     return first;
   }
 
@@ -304,14 +309,37 @@ export class MatrixClient implements ChatApi {
       "m.new_content": c,
       "m.relates_to": { rel_type: "m.replace", event_id: eventId },
     });
+    this.reannounceTyping(roomId); // an edit hides "typing…" too (tool ✅, streamed text)
   }
 
   async del(roomId: string, eventId: string): Promise<void> {
     await this.call("PUT", `/rooms/${encodeURIComponent(roomId)}/redact/${encodeURIComponent(eventId)}/${crypto.randomUUID()}`, {});
   }
 
+  private putTyping(roomId: string, on: boolean): Promise<any> {
+    return this.call("PUT", `/rooms/${encodeURIComponent(roomId)}/typing/${encodeURIComponent(this.userId)}`, on ? { typing: true, timeout: TYPING_MS } : { typing: false });
+  }
+
   async typing(roomId: string, on = true): Promise<void> {
-    await this.call("PUT", `/rooms/${encodeURIComponent(roomId)}/typing/${encodeURIComponent(this.userId)}`, on ? { typing: true, timeout: TYPING_MS } : { typing: false });
+    if (this.retypeTimer) clearTimeout(this.retypeTimer); // an explicit on/off wins over a pending re-announce
+    this.retypeTimer = null;
+    this.typingRoom = on ? roomId : "";
+    await this.putTyping(roomId, on);
+  }
+
+  // Element hides "typing…" whenever the sender posts a message, and Synapse only announces
+  // *changes*, so a repeated "on" never reaches the client. So after a message: off now (not
+  // visible, it is hidden already), then on again a moment later. An immediate on is ignored.
+  private reannounceTyping(roomId: string): void {
+    if (this.typingRoom !== roomId) return;
+    if (this.retypeTimer) clearTimeout(this.retypeTimer);
+    const log = (err: Error) => console.error(`[matrix] typing failed: ${err.message}`);
+    void this.putTyping(roomId, false).catch(log);
+    this.retypeTimer = setTimeout(() => {
+      this.retypeTimer = null;
+      void this.putTyping(roomId, true).catch(log);
+    }, this.retypeMs);
+    this.retypeTimer.unref?.();
   }
 
   async react(roomId: string, eventId: string, emoji: string): Promise<void> {
