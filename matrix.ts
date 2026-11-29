@@ -21,6 +21,7 @@ export interface ChatApi {
   typing(roomId: string): Promise<void>;
   react(roomId: string, eventId: string, emoji: string): Promise<void>;
   download(mxc: string, maxBytes: number): Promise<Buffer>; // attachment from the user
+  sendFile(roomId: string, name: string, bytes: Buffer, mime: string): Promise<void>; // attachment to the user
 }
 
 export class MatrixError extends Error {
@@ -239,6 +240,21 @@ export class MatrixClient implements ChatApi {
     const buf = Buffer.from(await res.arrayBuffer());
     if (buf.length > maxBytes) throw new Error("file too large");
     return buf;
+  }
+
+  // Uploads to the media repo, then posts it: image/audio/video get their own msgtype
+  // (clients preview them), anything else is a plain file. XXX: no 429 retry here.
+  async sendFile(roomId: string, name: string, bytes: Buffer, mime: string): Promise<void> {
+    const res = await fetch(`${this.base}/_matrix/media/v3/upload?filename=${encodeURIComponent(name)}`, {
+      method: "POST",
+      headers: { "content-type": mime, authorization: `Bearer ${this.token}` },
+      body: bytes,
+      signal: AbortSignal.timeout(120000),
+    });
+    const json: any = (await res.json().catch(() => ({}))) ?? {};
+    if (!res.ok) throw new MatrixError(res.status, json.errcode ?? "?", json.error ?? res.statusText);
+    const msgtype = ({ image: "m.image", audio: "m.audio", video: "m.video" } as Record<string, string>)[mime.split("/")[0]!] ?? "m.file";
+    await this.put(roomId, "m.room.message", { msgtype, body: name, url: json.content_uri, info: { mimetype: mime, size: bytes.length } });
   }
 
   async join(roomId: string): Promise<void> {

@@ -24,6 +24,7 @@ export function fakeApi(): { api: ChatApi; calls: Call[]; typings: () => number;
     del: async (room, id) => { calls.push(["del", room, id]); },
     typing: async () => { typings++; },
     react: async (room, id, emoji) => { calls.push(["react", room, id, emoji]); },
+    sendFile: async (room, name, bytes, mime) => { calls.push(["sendFile", room, name, bytes.toString(), mime]); },
     download: async (url) => { calls.push(["download", url]); return Buffer.from("file-bytes"); },
   };
   return { api, calls, typings: () => typings, sent: () => calls.filter((c) => c[0] === "send").map((c) => c[2] as string) };

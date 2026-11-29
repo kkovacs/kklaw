@@ -1,11 +1,12 @@
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import { mkdir, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { createRelay, type Relay } from "./relay";
 import { createPiClient, type PiClient, type PiResponse } from "./pi-client";
 import { scanSessions, formatSessionDate, type SessionInfo } from "./sessions";
 import { MatrixClient, splitText, type ChatApi } from "./matrix";
 import { InjectWatcher } from "./inject";
+import { OutboxWatcher } from "./outbox";
 
 // ============================================================
 // Config (loaded from .env by Bun auto)
@@ -14,6 +15,8 @@ import { InjectWatcher } from "./inject";
 const PI_PATH = (process.env.PI_PATH ?? "pi").replace(/^~/, homedir());
 const SESSION_DIR = (process.env.PI_SESSION_DIR ?? join(homedir(), ".pi", "agent", "sessions")).replace(/^~/, homedir());
 const INJECT_DIR = (process.env.INJECT_DIR ?? join(homedir(), ".pi", "agent", "injects")).replace(/^~/, homedir());
+// Files pi copies here are sent to the user, then deleted.
+const OUTBOX_DIR = (process.env.OUTBOX_DIR ?? join(homedir(), ".pi", "agent", "outbox")).replace(/^~/, homedir());
 
 // Where attachments from the user are saved (unset = uploads are refused).
 // A function, not a constant, so tests can point it at a temp dir.
@@ -892,6 +895,18 @@ export class Gateway {
     void this.startPiSession(roomId, text);
   }
 
+  // A file pi dropped in the outbox, posted to the home room. Errors go to the room
+  // (pi never sees them); the watcher deletes the file regardless.
+  async sendOutbox(path: string, name: string): Promise<void> {
+    try {
+      if ((await stat(path)).size > MAX_UPLOAD_BYTES) throw new Error(`too large (limit ${MAX_UPLOAD_BYTES >> 20} MB)`);
+      await this.api.sendFile(this.homeRoom, name, await readFile(path), Bun.file(path).type.split(";")[0]!);
+    } catch (err) {
+      console.error(`[outbox] ${name}: ${err instanceof Error ? err.message : String(err)}`);
+      await this.reply(this.homeRoom, `❌ couldn't send ${name}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   // Photo/file/voice/video from the user (m.image etc.): saved to UPLOAD_DIR, then
   // pi is told the path (it reads the file itself, with its own tools). Called by the wiring.
   // XXX: photos are not passed to the model as ImageContent; pi must open the file.
@@ -1038,6 +1053,9 @@ if (import.meta.main) {
   const watcher = new InjectWatcher(INJECT_DIR, (text, filename) => gateway.injectPrompt(text, filename));
   watcher.start();
   dbg(1, `inject watcher started dir=${INJECT_DIR}`);
+
+  await new OutboxWatcher(OUTBOX_DIR, (path, name) => gateway.sendOutbox(path, name)).start();
+  dbg(1, `outbox watcher started dir=${OUTBOX_DIR}`);
 
   console.log("kklaw gateway started");
   })().catch((err) => {

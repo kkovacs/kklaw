@@ -9,7 +9,7 @@ Matrix user ──HTTPS──→ homeserver ←─/sync─ kklaw ──JSONL std
                                     ─send/edit→       ←──JSONL stdout──  pi
 ```
 
-Source files: `index.ts` (`Gateway` class + startup wiring at the bottom), `matrix.ts` (Matrix client: login with token cache, `/sync` loop, send/edit/redact/react/typing, text splitting), `relay.ts` (debounced streaming), `pi-client.ts` (subprocess + JSONL + request/response correlation), `sessions.ts` (session scanning), `inject.ts` (file-based prompt injection).
+Source files: `index.ts` (`Gateway` class + startup wiring at the bottom), `matrix.ts` (Matrix client: login with token cache, `/sync` loop, send/edit/redact/react/typing, text splitting), `relay.ts` (debounced streaming), `pi-client.ts` (subprocess + JSONL + request/response correlation), `sessions.ts` (session scanning), `inject.ts` (file-based prompt injection), `outbox.ts` (watches the outbox dir, hands settled files to `Gateway.sendOutbox()`).
 
 `Gateway` talks to the `ChatApi` interface from `matrix.ts` (`send`, `edit`, `del`, `typing`, `react`), so tests use a recording fake. Ids are strings: room ids and event ids; `""` means "none".
 
@@ -56,7 +56,9 @@ Every `get_state` response stores `sessionId` in `Gateway.currentSessionId`, so 
 - **Login is cached** in `.matrix-token.json` (keyed by homeserver+user+device; validated with `whoami`): Synapse rate-limits password logins per IP, so a restart loop would lock the bot out. Fixed `device_id` keeps one device. Accounts are created by the server admin; kklaw never registers.
 - **One user, one room**: `accepts()` is the whole access control. No reply to strangers (silent), invites from others ignored.
 - **Bot messages need `formatted_body`**: Element does not render Markdown in incoming messages. Pi's Markdown goes through `Bun.markdown.html`; command output uses `<pre>` (`fmt: "md" | "pre"`).
-- **Uploads are "save and tell pi the path"**: one code path for photos, files, voice, video. Pi opens the file itself, so no base64 `ImageContent` (XXX if a model can't view images from a path). Filenames are user-controlled: `basename` + `[\w.-]` whitelist (no spaces, the path goes into a prompt) keep them inside `UPLOAD_DIR`. Only unencrypted rooms (`content.url`); no outbound (Pi → user) files yet.
+- **Uploads are "save and tell pi the path"**: one code path for photos, files, voice, video. Pi opens the file itself, so no base64 `ImageContent` (XXX if a model can't view images from a path). Filenames are user-controlled: `basename` + `[\w.-]` whitelist (no spaces, the path goes into a prompt) keep them inside `UPLOAD_DIR`. Only unencrypted rooms (`content.url`).
+- **Outbound files are an outbox directory**, not a command or a marker in prose: `OutboxWatcher` polls `OUTBOX_DIR` (3 s), skips dotfiles/symlinks/subdirs and files whose ctime is under 1.5 s old (still being written; ctime, because `cp -p` keeps an old mtime), calls `Gateway.sendOutbox()` → `MatrixClient.sendFile()` (media upload + `m.image`/`m.audio`/`m.video`/`m.file`), then **deletes the file whatever happened** (no retries, no state; errors go to the room as `❌ couldn't send …`). Files queued while the daemon was down are sent at startup. XXX: no 429 retry on the upload.
+- **For the agent (pi):** to send the user a file, `cp` (never `mv`: the outbox copy is deleted after sending) it into `~/.pi/agent/outbox/`. Max 50 MB, no captions; say what you sent in your reply. The user sees failures, you don't.
 - **Raw HTML in pi's prose is escaped** (`noHtmlBlocks`/`noHtmlSpans`): "use the `<b>` tag" must show literally, not render or vanish.
 - **Tables**: Markdown tables are rewritten to aligned code blocks by `tablesToCode()` before rendering, because mobile clients ignore HTML `<table>`. Desktop loses real tables; mobile is the main client.
 - **Text limit** is in bytes: events are capped at 64 KiB and an edit carries the text three times (`formatted_body`, `new_content.body`, `new_content.formatted_body`), so `MAX_BYTES` is 12000 UTF-8 bytes (CJK is 3 bytes/char, emoji 4). `send()` splits longer text; while streaming, the editor shows the cut text and sends the rest as follow-up messages on the final edit (XXX: a split can cut a code fence in half; text full of `<>&` grows when HTML-escaped).
@@ -120,6 +122,7 @@ Bun auto-loads `.env` from the project root (the directory containing `package.j
 | `PI_SESSION_DIR` | root dir for session `.jsonl` scan | `~/.pi/agent/sessions/` |
 | `INJECT_DIR` | directory watched for prompt files | `~/.pi/agent/injects/` |
 | `UPLOAD_DIR` | where attachments from the user are saved | — (uploads refused if unset) |
+| `OUTBOX_DIR` | files pi copies here are sent to the user, then deleted | `~/.pi/agent/outbox/` |
 
 Runtime state: `.matrix-token.json` (cached access token, gitignored).
 

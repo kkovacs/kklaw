@@ -89,6 +89,8 @@ For example, juggling multiple sessions:
 
 Attach a photo, file, voice message or video in your Matrix client. `kklaw` downloads it into `UPLOAD_DIR` (name sanitized, timestamp prefix) and tells Pi `file from user: <path>`, plus your caption if you wrote one. Pi reads the file with its own tools; photos are not passed to the model directly (XXX). Limit: 50 MB. If `UPLOAD_DIR` is unset, attachments are refused with a message.
 
+**Pi → you:** Pi sends a file by *copying* it into `OUTBOX_DIR` (`cp report.pdf ~/.pi/agent/outbox/`). `kklaw` uploads it to the home room (images, audio and video show as such, the rest as files) and then deletes it from the outbox, whether or not the send worked; a failure shows up as `❌ couldn't send <name>: <reason>` in the room (Pi doesn't see it). Limit: 50 MB. No captions; Pi says what it sent in its reply. The agent instruction is in `AGENTS.md`, which Pi reads because it runs in this directory.
+
 Use `!` to run a shell command — e.g. `!ls -l uploads/`. Your LLM sees the output on the next turn. Use `!!` with the same syntax to run a command without later injecting its output into the LLM context.
 
 There is no _kklaw-embedded_ way for Pi to send files back to you (yet). But options abound: use `git` sync (see below), tell the LLM to build a tiny "send-me-file" skill, send files to you via email, or run `timeout 30 -- python -m http.server` with Tailscale...
@@ -173,6 +175,7 @@ Bun auto-loads `.env` from the project root (where `package.json` is), not from 
 | `MATRIX_ALLOWED_USER` | the one user to talk to, full id (`@me:example.org`) | **required** |
 | `MATRIX_DEVICE_ID` | fixed device id, so restarts reuse one device | `kklaw` |
 | `UPLOAD_DIR` | where attachments you send are saved | — (uploads refused if unset) |
+| `OUTBOX_DIR` | files Pi copies here are sent to you, then deleted | `~/.pi/agent/outbox/` |
 | `..._API_KEY` | any [provider key](https://pi.dev/docs/latest/providers) works | — |
 | `PI_PATH` | path to pi binary (`~` expanded) | `pi` (in PATH) |
 | `INJECT_DIR` | directory watched for prompt files | `~/.pi/agent/injects/` |

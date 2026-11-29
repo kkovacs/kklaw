@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterAll } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Gateway } from "../index";
@@ -318,6 +318,32 @@ describe("uploads from the user", () => {
     t.api.download = async () => { throw new Error("download failed: 404"); };
     await t.gateway.handleUpload(ROOM, "$m", mxc);
     expect(t.sent().at(-1)).toContain("❌ Upload failed: download failed: 404");
+    expect(t.piCommands).toEqual([]);
+  });
+});
+
+describe("outbox: files pi sends to the user", () => {
+  const dir = mkdtempSync(join(tmpdir(), "kklaw-out-"));
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("posts the file to the home room with its mime type", async () => {
+    const { gateway, calls } = setup();
+    writeFileSync(join(dir, "notes.txt"), "hello");
+    await gateway.sendOutbox(join(dir, "notes.txt"), "notes.txt");
+    expect(calls).toEqual([["sendFile", ROOM, "notes.txt", "hello", "text/plain"]]);
+  });
+
+  it("tells the room (not pi) when it can't send: too large, or the upload fails", async () => {
+    const t = setup();
+    writeFileSync(join(dir, "big.bin"), "");
+    truncateSync(join(dir, "big.bin"), 51 * 1024 * 1024);
+    await t.gateway.sendOutbox(join(dir, "big.bin"), "big.bin");
+    expect(t.sent().at(-1)).toContain("❌ couldn't send big.bin: too large");
+    expect(t.calls.some((c) => c[0] === "sendFile")).toBe(false);
+
+    t.api.sendFile = async () => { throw new Error("413 M_TOO_LARGE: nope"); };
+    await t.gateway.sendOutbox(join(dir, "notes.txt"), "notes.txt");
+    expect(t.sent().at(-1)).toContain("❌ couldn't send notes.txt: 413 M_TOO_LARGE");
     expect(t.piCommands).toEqual([]);
   });
 });

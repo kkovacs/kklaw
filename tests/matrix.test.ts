@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { MatrixClient, MatrixError, splitText, tablesToCode, MAX_BYTES } from "../matrix";
 
 // Stub fetch: `handler` gets (method, path, body) and returns [status, json].
-type Req = { method: string; path: string; body: any; auth?: string; bytes: number };
+type Req = { method: string; path: string; body: any; auth?: string; bytes: number; type?: string };
 const realFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = realFetch; });
 function stub(handler: (r: Req) => [number, unknown]): Req[] {
@@ -13,8 +13,9 @@ function stub(handler: (r: Req) => [number, unknown]): Req[] {
   globalThis.fetch = (async (url: string, init: RequestInit) => {
     const r: Req = {
       method: init.method!, path: (({ pathname, search }) => pathname + search)(new URL(url)).replace("/_matrix/client/v3", ""),
-      body: init.body ? JSON.parse(init.body as string) : undefined,
+      body: typeof init.body === "string" ? JSON.parse(init.body) : init.body, // raw Buffer for media uploads
       auth: (init.headers as Record<string, string>).authorization,
+      type: (init.headers as Record<string, string>)["content-type"],
       bytes: init.body ? Buffer.byteLength(init.body as string) : 0,
     };
     reqs.push(r);
@@ -24,6 +25,27 @@ function stub(handler: (r: Req) => [number, unknown]): Req[] {
   return reqs;
 }
 const client = (token = "tok") => Object.assign(new MatrixClient("https://hs.example/"), { token, userId: "@bot:hs" });
+
+describe("sendFile", () => {
+  it("uploads the raw bytes, then posts image/audio/video as their msgtype and the rest as m.file", async () => {
+    const reqs = stub((r) => r.path.includes("/upload") ? [200, { content_uri: "mxc://hs/up1" }] : [200, { event_id: "$x" }]);
+    await client().sendFile("!r:hs", "cat photo.png", Buffer.from("PNG"), "image/png");
+    await client().sendFile("!r:hs", "a.pdf", Buffer.from("PDF"), "application/pdf");
+    const [up, ev, , ev2] = reqs;
+    expect(up!.path).toBe("/_matrix/media/v3/upload?filename=cat%20photo.png");
+    expect(up!.auth).toBe("Bearer tok");
+    expect(up!.type).toBe("image/png");
+    expect(Buffer.from(up!.body as Buffer).toString()).toBe("PNG");
+    expect(ev!.body).toEqual({ msgtype: "m.image", body: "cat photo.png", url: "mxc://hs/up1", info: { mimetype: "image/png", size: 3 } });
+    expect(ev2!.body.msgtype).toBe("m.file");
+  });
+
+  it("throws on a rejected upload and posts no message", async () => {
+    const reqs = stub(() => [413, { errcode: "M_TOO_LARGE", error: "too big" }]);
+    await expect(client().sendFile("!r:hs", "a.bin", Buffer.from("x"), "application/octet-stream")).rejects.toThrow("M_TOO_LARGE");
+    expect(reqs).toHaveLength(1);
+  });
+});
 
 describe("splitText", () => {
   it("budgets bytes, not characters: every event, even as an edit (3 copies), fits 64 KiB for ASCII, CJK and emoji", async () => {
