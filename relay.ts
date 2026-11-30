@@ -36,6 +36,9 @@ export function createRelay(opts: {
     onDelta(text: string): void {
       buf += text;
       if (!started) {
+        // Nothing visible yet (models often open with "\n\n" before a tool call): keep the
+        // immediate-send slot open, or the real text would wait for the final edit.
+        if (!buf.trim()) return;
         started = true;
         opts.log?.("first edit now (no debounce)");
         doEdit();
@@ -48,8 +51,12 @@ export function createRelay(opts: {
         clearTimeout(editTimer);
         editTimer = null;
       }
-      if (!buf) {
-        opts.log?.("finalize: empty buffer, nothing to edit");
+      // Whitespace only = no content (e.g. a message whose only text block is "\n\n"):
+      // nothing to finalize, and an error may still be surfaced in this slot.
+      if (!buf.trim()) {
+        opts.log?.("finalize: no visible content, nothing to edit");
+        buf = '';
+        started = false;
         return false;
       }
       opts.log?.(`final edit len=${buf.length}`);

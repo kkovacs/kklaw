@@ -120,12 +120,16 @@ function toolArgPreview(toolName: string, args: Record<string, unknown> | undefi
 // in half.
 export function createEditor(api: ChatApi, roomId: string) {
   let id = "";
+  let lastSent = "";
   let last: Promise<unknown> = Promise.resolve();
   const step = async (full: string, isFinal?: boolean) => {
     const [head, ...rest] = splitText(full);
     const text = rest.length && !isFinal ? head + " …" : head!;
+    if (!id && !text.trim()) return; // whitespace-only (e.g. "\n\n" before a tool call): no bubble
+    if (isFinal && text === lastSent) return; // already current: no redundant "edited"
     if (id) await api.edit(roomId, id, text, "md");
     else id = await api.send(roomId, text, "md");
+    lastSent = text;
     if (isFinal) for (const chunk of rest) await api.send(roomId, chunk, "md");
   };
   return {

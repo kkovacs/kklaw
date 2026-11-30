@@ -88,10 +88,18 @@ describe("streaming a reply", () => {
     await gateway.startPiSession(ROOM, "go");
     await feed(gateway, assistantStart, delta("one"), { type: "message_end", message: {} },
       assistantStart, delta("two"), { type: "message_end", message: {} });
+    // Identical text is not re-sent as a final edit (no redundant "edited" badge).
     expect(calls.map((c) => c.slice(0, 4))).toEqual([
-      ["send", ROOM, "one", "md"], ["edit", ROOM, "$e1", "one"],
-      ["send", ROOM, "two", "md"], ["edit", ROOM, "$e2", "two"], // a new message, not an edit of $e1
+      ["send", ROOM, "one", "md"],
+      ["send", ROOM, "two", "md"], // a new message, not an edit of $e1
     ]);
+  });
+
+  it("a whitespace-only text block (\"\\n\\n\" before a tool call) creates no message and no edit", async () => {
+    const { gateway, calls } = setup();
+    await gateway.startPiSession(ROOM, "go");
+    await feed(gateway, assistantStart, delta("\n\n"), { type: "message_end", message: {} });
+    expect(calls).toEqual([]);
   });
 
   it("shows tool calls as 🔧 then ✅ edit, plus a summary at agent_end", async () => {
