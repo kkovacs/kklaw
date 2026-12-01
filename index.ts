@@ -49,6 +49,9 @@ function streamingTick(): void {
 // Matrix edits are real events (each one counts against the server's rate limit
 // and shows in clients' history), so stream slower than Telegram did.
 const EDIT_DEBOUNCE_MS = 1500;
+// Short delay before the first edit so no one-word opening in push
+// notification. Only a still-streaming text block waits this long (message_end finalizes).
+const EDIT_INITIAL_MS = 500;
 
 // ============================================================
 // Pi protocol types
@@ -219,6 +222,7 @@ export class Gateway {
               console.error(`[matrix] edit failed: ${err.message}`),
             ),
           debounceMs: EDIT_DEBOUNCE_MS,
+          initialMs: EDIT_INITIAL_MS,
           log: (msg) => dbg(1, msg),
         });
       }

@@ -42,12 +42,14 @@ describe("streaming a reply", () => {
     await gateway.startPiSession(ROOM, "Hello robot!");
     for (const line of loadFixtureLines("hello-robot.jsonl")) await feed(gateway, JSON.parse(line));
     await feed(gateway, { type: "agent_settled" }); // fixture predates agent_settled
-    expect(calls.filter((c) => c[0] === "send")).toHaveLength(1); // one reply message, created at once...
-    const last = calls.filter((c) => c[0] === "edit").at(-1)!;
-    expect(last[2]).toBe("$e1"); // ...and finished by editing that same message
-    expect(last[3]).toStartWith("\n\nHello! I'm here to help with your kklaw project");
-    expect(last[3]).toEndWith("Just let me know what you need!");
-    expect(last[4]).toBe("md");
+    // The fixture reply ends inside the initial window, so its single write is the final one:
+    // no id yet, and no redundant m.replace (which would show an "edited" badge).
+    expect(calls.filter((c) => c[0] === "send")).toHaveLength(1);
+    expect(calls.filter((c) => c[0] === "edit")).toHaveLength(0);
+    const last = calls.filter((c) => c[0] === "send").at(-1)!;
+    expect(last[2]).toStartWith("\n\nHello! I'm here to help with your kklaw project");
+    expect(last[2]).toEndWith("Just let me know what you need!");
+    expect(last[3]).toBe("md");
     expect(gateway.piStreaming).toBe(false);
     expect(gateway.currentChatId).toBe("");
   });
@@ -58,12 +60,28 @@ describe("streaming a reply", () => {
     const line = "x".repeat(99) + "\n";
     const text = line.repeat(Math.ceil((MAX_BYTES * 2.5) / line.length));
     await feed(gateway, assistantStart, delta(text), { type: "message_end", message: {} });
-    const edit = calls.filter((c) => c[0] === "edit").at(-1)!;
-    const follow = calls.filter((c) => c[0] === "send").slice(1).map((c) => c[2] as string);
-    const parts = [edit[3] as string, ...follow];
-    expect(follow.length).toBe(2);
+    // Whole reply inside the initial window: the final edit is also the first write (a send).
+    const sends = calls.filter((c) => c[0] === "send");
+    const parts = sends.map((c) => c[2] as string);
+    expect(parts.length).toBe(3); // first part + two follow-ups
     for (const p of parts) expect(p.length).toBeLessThanOrEqual(MAX_BYTES);
     expect(parts.join("\n").trimEnd()).toBe(text.trimEnd());
+  });
+
+  it("holds the first chunk for the initial delay, then streams as edits of that message", async () => {
+    const { gateway, calls } = setup();
+    await gateway.startPiSession(ROOM, "go");
+    await feed(gateway, assistantStart, delta("Yes"));
+    expect(calls.filter((c) => c[0] === "send")).toHaveLength(0); // nothing yet: "Yes" alone is not a message
+    await Bun.sleep(560); // EDIT_INITIAL_MS (500) plus slack
+    expect(calls.filter((c) => c[0] === "send")).toHaveLength(1);
+    await feed(gateway, delta(" it is"));
+    await gateway.currentRelay!.onDone();
+    const edits = calls.filter((c) => c[0] === "edit");
+    expect(edits.length).toBe(1);
+    const edit = edits.at(-1)!;
+    expect(edit[2]).toBe("$e1"); // same message the first chunk created
+    expect(edit[3]).toBe("Yes it is");
   });
 
   it("shows a pi error as a message, exactly once, when no text was produced", async () => {

@@ -9,12 +9,14 @@ export interface Relay {
 export function createRelay(opts: {
   edit(text: string, isFinal?: boolean): Promise<unknown>;
   debounceMs?: number;
+  initialMs?: number;
   log?(msg: string): void;
 }): Relay {
   let buf = '';
   let editTimer: ReturnType<typeof setTimeout> | null = null;
   let started = false; // the first delta of a message is sent at once, the rest debounced
   const debounceMs = opts.debounceMs ?? 600;
+  const initialMs = opts.initialMs ?? 0;
 
   function doEdit(): void {
     if (!buf) return;
@@ -23,13 +25,13 @@ export function createRelay(opts: {
     });
   }
 
-  function scheduleEdit(): void {
+  function scheduleEdit(ms = debounceMs): void {
     if (editTimer) return;
-    opts.log?.(`scheduling edit in ${debounceMs}ms (pending=${buf.length})`);
+    opts.log?.(`scheduling edit in ${ms}ms (pending=${buf.length})`);
     editTimer = setTimeout(() => {
       editTimer = null;
       doEdit();
-    }, debounceMs);
+    }, ms);
   }
 
   return {
@@ -40,6 +42,11 @@ export function createRelay(opts: {
         // immediate-send slot open, or the real text would wait for the final edit.
         if (!buf.trim()) return;
         started = true;
+        if (initialMs > 0) {
+          opts.log?.(`first edit after ${initialMs}ms`);
+          scheduleEdit(initialMs);
+          return;
+        }
         opts.log?.("first edit now (no debounce)");
         doEdit();
         return;
