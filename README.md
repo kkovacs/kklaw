@@ -160,9 +160,19 @@ This example runs in a loop with a 5 sec backoff, so to restart `kklaw` just sen
 @reboot tmux new-session -d -s kklaw 'cd ~/workspace/; while true; do ( set -a ; . .env ; set +a ; bun run ~/kklaw/index.ts -v --continue ; sleep 5 ); done'
 ```
 
+## Single binary
+
+Bun can compile `kklaw` into one self-contained executable (Bun runtime included, ~100 MB):
+
+```bash
+bun build --compile --outfile kklaw index.ts
+```
+
+Start it from a directory that holds its `.env` — a compiled binary loads `.env` from the current working directory.
+
 ## Configuration (`.env`)
 
-Bun auto-loads `.env` from the project root (where `package.json` is), not from CWD.
+Bun auto-loads `.env` from the project root (where `package.json` is), not from CWD. A compiled binary (see above) loads it from the CWD instead.
 
 | Variable | Purpose | Default |
 |----------|---------|---------|

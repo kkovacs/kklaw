@@ -1,7 +1,4 @@
 import { describe, it, expect, afterEach } from "bun:test";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { MatrixClient, MatrixError, splitText, tablesToCode, MAX_BYTES } from "../matrix";
 
 // Stub fetch: `handler` gets (method, path, body) and returns [status, json], or HANG.
@@ -304,45 +301,33 @@ describe("download", () => {
 });
 
 describe("login", () => {
-  const opts = (tokenFile: string) => ({ user: "bot", password: "pw", deviceId: "kklaw", tokenFile });
-  const tmp = () => join(mkdtempSync(join(tmpdir(), "kklaw-mx-")), "token.json");
-  const saved = (file: string, over: object = {}) => writeFileSync(file, JSON.stringify({ base: "https://hs.example", user: "bot", deviceId: "kklaw", token: "old", userId: "@bot:hs", ...over }));
+  const opts = { user: "bot", password: "pw", deviceId: "kklaw" };
 
-  it("reuses a cached token that whoami accepts: no password login (Synapse rate-limits those)", async () => {
-    const file = tmp(); saved(file);
-    const reqs = stub((r) => r.path === "/account/whoami" ? [200, { user_id: "@bot:hs" }] : [500, {}]);
-    const c = new MatrixClient("https://hs.example");
-    await c.ensureLogin(opts(file));
-    expect(reqs.map((r) => r.path)).toEqual(["/account/whoami"]);
-    expect([c.token, c.userId]).toEqual(["old", "@bot:hs"]);
-  });
-
-  it("logs in with a fixed device id and rewrites the cache when the token was rejected", async () => {
-    const file = tmp(); saved(file);
-    const reqs = stub((r) => r.path === "/account/whoami" ? [401, { errcode: "M_UNKNOWN_TOKEN" }]
-      : [200, { access_token: "fresh", user_id: "@bot:hs" }]);
-    const c = new MatrixClient("https://hs.example");
-    await c.ensureLogin(opts(file));
-    expect(reqs[1]!.body).toMatchObject({ type: "m.login.password", identifier: { user: "bot" }, password: "pw", device_id: "kklaw" });
-    expect(JSON.parse(readFileSync(file, "utf8")).token).toBe("fresh");
-  });
-
-  it("ignores a cache written for another user or device", async () => {
-    const file = tmp(); saved(file, { user: "someone-else" });
+  it("logs in with a fixed device id and keeps the token in memory", async () => {
     const reqs = stub(() => [200, { access_token: "fresh", user_id: "@bot:hs" }]);
-    await new MatrixClient("https://hs.example").ensureLogin(opts(file));
-    expect(reqs.map((r) => r.path)).toEqual(["/login"]);
+    const c = new MatrixClient("https://hs.example");
+    await c.ensureLogin(opts);
+    expect(reqs.map((r) => r.path)).toEqual(["/login"]); // no whoami, no cache file
+    expect(reqs[0]!.body).toMatchObject({ type: "m.login.password", identifier: { user: "bot" }, password: "pw", device_id: "kklaw" });
+    expect([c.token, c.userId]).toEqual(["fresh", "@bot:hs"]);
   });
 
   it("retries instead of throwing when the server is down (or an auth proxy answers 401)", async () => {
-    const file = tmp();
     let n = 0;
     const reqs = stub(() => (++n <= 3 ? [503, { errcode: "M_UNAVAILABLE" }] : [200, { access_token: "fresh", user_id: "@bot:hs" }]));
     const c = new MatrixClient("https://hs.example");
     c.loginRetryMs = 2; // the real backoff starts at 2s and doubles
-    await c.ensureLogin(opts(file));
+    await c.ensureLogin(opts);
     expect(reqs.length).toBe(4);
     expect(c.token).toBe("fresh");
+  });
+
+  it("fails fast on a bug: anything that is not the server answering or the connection failing is not retried", async () => {
+    const reqs = stub(() => { throw new RangeError("boom"); });
+    const c = new MatrixClient("https://hs.example");
+    c.loginRetryMs = 2;
+    await expect(c.ensureLogin(opts)).rejects.toThrow("boom");
+    expect(reqs.length).toBe(1);
   });
 });
 
@@ -438,6 +423,18 @@ describe("sync resilience", () => {
     await until(() => seen.length === 1);
     expect(seen).toEqual(["ready"]);
     expect(reqs.length).toBeGreaterThanOrEqual(3); // 503, 403, then the first real batch
+  });
+
+  it("fails fast on a bug: a callback that throws is not retried as a network error", async () => {
+    const steps: any[] = [
+      [200, { next_batch: "s1", rooms: {} }],
+      [200, { next_batch: "s2", rooms: { join: { "!r:hs": { timeline: { events: [msg("hi")] } } } } }],
+    ];
+    const reqs = stub(() => (steps.length ? steps.shift() : HANG));
+    const c = client();
+    await expect(c.startSync({ onReady: () => {}, onInvite: () => {}, onMessage: () => { throw new RangeError("bug"); } }))
+      .rejects.toThrow("bug");
+    expect(reqs.length).toBe(2); // one failed batch, no retry loop
   });
 });
 

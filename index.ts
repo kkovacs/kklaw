@@ -973,8 +973,8 @@ if (import.meta.main) {
   const deviceId = process.env.MATRIX_DEVICE_ID || "kklaw";
 
   const client = new MatrixClient(homeserver);
-  // Never throws: retries (2s backoff) until the homeserver gives us a token.
-  await client.ensureLogin({ user, password, deviceId, tokenFile: join(import.meta.dir, ".matrix-token.json") });
+  // Never throws on a transport problem: retries (2s backoff) until the homeserver answers.
+  await client.ensureLogin({ user, password, deviceId });
   console.error(`[matrix] logged in as ${client.userId}, allowed user ${allowedUser}`);
 
   dbg(1, `PI_PATH=${PI_PATH}`);

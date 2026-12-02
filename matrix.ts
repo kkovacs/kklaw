@@ -1,9 +1,8 @@
 // matrix.ts — minimal Matrix client-server API client (fetch only, no SDK):
-// login (cached token), /sync loop, send/edit/react/typing.
+// login, /sync loop, send/edit/react/typing.
 // Unencrypted rooms only. XXX: no E2EE (decided: private server, v1).
-// Callers: index.ts (Gateway uses ChatApi; main wiring uses login/startSync).
+// Callers: index.ts (Gateway uses ChatApi; main wiring uses ensureLogin/startSync).
 
-import { readFileSync, writeFileSync } from "node:fs";
 
 // Per-event text budget in UTF-8 BYTES, not characters (CJK is 3 bytes, emoji 4). The
 // Matrix event limit is 64 KiB and an edit carries the text three times (formatted_body,
@@ -38,6 +37,15 @@ export class MatrixError extends Error {
   constructor(public status: number, public errcode: string, message: string) {
     super(`${status} ${errcode}: ${message}`);
   }
+}
+
+// Retryable = the homeserver answered (any HTTP status) or the connection itself failed
+// (fetch throws TypeError for ECONNREFUSED/DNS, a DOMException TimeoutError for the abort).
+// Everything else (TypeError from our own code, bad JSON, ...) is a bug and must fail fast.
+function isTransport(err: unknown): boolean {
+  if (err instanceof MatrixError) return true;
+  if (err instanceof TypeError) return true; // fetch's network errors; XXX also a bad URL
+  return err instanceof DOMException && err.name === "TimeoutError";
 }
 
 const utf8 = (s: string) => Buffer.byteLength(s, "utf8");
@@ -126,7 +134,7 @@ function content(text: string, fmt: Fmt, notice = false): Record<string, unknown
 export class MatrixClient implements ChatApi {
   token = "";
   userId = "";
-  private creds: { user: string; password: string; deviceId: string; tokenFile?: string } | null = null;
+  private creds: { user: string; password: string; deviceId: string } | null = null;
   retypeMs = 1000; // a field so tests can shorten it
   syncRetryMs = SYNC_RETRY_MS; // ditto; the real backoff would make the tests wait
   loginRetryMs = LOGIN_RETRY_MS;
@@ -158,49 +166,26 @@ export class MatrixClient implements ChatApi {
     }
   }
 
-  // Login. Synapse rate-limits password logins per IP (burst 5, slow refill), so
-  // a crash/restart loop would get locked out: reuse the access token cached in
-  // tokenFile, and password-login only if the server rejects it. A fixed
-  // device_id keeps all logins on one device instead of piling up new ones.
-  // Accounts are created by the server admin; kklaw never registers.
-  // Never throws: an unreachable homeserver, a proxy answering 401, or a rejected
-  // password is retried with backoff (2s doubling to 60s) until it works, because a
-  // dead daemon misses messages for good (startSync drops the batch it wakes up to).
+  // Login. The access token lives in memory only: one password login per start (Synapse
+  // rate-limits those per IP, so restarts should be rare — that is what the retry loop
+  // below is for, in-process). A fixed device_id keeps all logins on one device instead
+  // of piling up new ones; accounts are created by the server admin, kklaw never registers.
+  // Never throws on a transport problem: an unreachable homeserver, a proxy answering 401
+  // or a rejected password is retried with backoff (2s doubling to 60s), because a dead
+  // daemon misses messages for good (startSync drops the batch it wakes up to). Bugs still
+  // fail fast: only a server answer or a failed connection is retried.
   // Callers: index.ts startup wiring, startSync() after a 401.
-  async ensureLogin(opts: { user: string; password: string; deviceId: string; tokenFile?: string }): Promise<void> {
+  async ensureLogin(opts: { user: string; password: string; deviceId: string }): Promise<void> {
     this.creds = opts;
     for (let wait = this.loginRetryMs; ; wait = Math.min(wait * 2, LOGIN_MAX_MS)) {
       try {
-        if (opts.tokenFile && (await this.loadToken(opts))) return;
         await this.loginFresh(opts);
-        this.saveToken();
         return;
       } catch (err) {
+        if (!isTransport(err)) throw err;
         console.error(`[matrix] login failed: ${err instanceof Error ? err.message : String(err)}; retry in ${wait / 1000}s`);
         await Bun.sleep(wait);
       }
-    }
-  }
-
-  private saveToken(): void {
-    const c = this.creds;
-    if (!c?.tokenFile) return;
-    writeFileSync(c.tokenFile, JSON.stringify({ base: this.base, user: c.user, deviceId: c.deviceId, token: this.token, userId: this.userId }), { mode: 0o600 });
-  }
-
-  // True if the cached token for this exact server/user/device still works.
-  private async loadToken(opts: { user: string; deviceId: string; tokenFile?: string }): Promise<boolean> {
-    let c: any;
-    try { c = JSON.parse(readFileSync(opts.tokenFile!, "utf8")); } catch { return false; }
-    if (c.base !== this.base || c.user !== opts.user || c.deviceId !== opts.deviceId) return false;
-    this.token = c.token;
-    try {
-      const w = await this.call("GET", "/account/whoami");
-      this.userId = w.user_id;
-      return true;
-    } catch (err) {
-      if (err instanceof MatrixError && err.status === 401) { this.token = ""; return false; }
-      throw err;
     }
   }
 
@@ -259,6 +244,9 @@ export class MatrixClient implements ChatApi {
           }
         }
       } catch (err) {
+        // Fail fast on anything that is not the server's fault: a bug in our own callbacks
+        // (or in this loop) must surface, not spin forever against a working homeserver.
+        if (!isTransport(err)) throw err;
         // 401: the token was rejected (soft logout, auth proxy restarting, server reset).
         // ensureLogin blocks until it has a working token again, backing off its own
         // password attempts; a 403 is an account/room permission problem, not a login one.

@@ -9,7 +9,7 @@ Matrix user ──HTTPS──→ homeserver ←─/sync─ kklaw ──JSONL std
                                     ─send/edit→       ←──JSONL stdout──  pi
 ```
 
-Source files: `index.ts` (`Gateway` class + startup wiring at the bottom), `matrix.ts` (Matrix client: login with token cache, `/sync` loop, send/edit/react/typing, text splitting), `relay.ts` (debounced streaming), `pi-client.ts` (subprocess + JSONL + request/response correlation), `sessions.ts` (session scanning), `inject.ts` (file-based prompt injection), `outbox.ts` (watches the outbox dir, hands settled files to `Gateway.sendOutbox()`).
+Source files: `index.ts` (`Gateway` class + startup wiring at the bottom), `matrix.ts` (Matrix client: login, `/sync` loop, send/edit/react/typing, text splitting), `relay.ts` (debounced streaming), `pi-client.ts` (subprocess + JSONL + request/response correlation), `sessions.ts` (session scanning), `inject.ts` (file-based prompt injection), `outbox.ts` (watches the outbox dir, hands settled files to `Gateway.sendOutbox()`).
 
 `Gateway` talks to the `ChatApi` interface from `matrix.ts` (`send`, `edit`, `typing`, `react`, `download`, `sendFile`), so tests use a recording fake. Ids are strings: room ids and event ids; `""` means "none".
 
@@ -53,7 +53,7 @@ Every `get_state` response stores `sessionId` in `Gateway.currentSessionId`, so 
 ## Key design decisions
 
 - **No Matrix SDK**: `matrix.ts` is ~250 lines of `fetch`. The SDKs pull in far more than a one-room bot needs. Unencrypted rooms only (XXX: no E2EE).
-- **Login is cached** in `.matrix-token.json` (keyed by homeserver+user+device; validated with `whoami`): Synapse rate-limits password logins per IP, so a restart loop would lock the bot out. Fixed `device_id` keeps one device. Accounts are created by the server admin; kklaw never registers. `MatrixClient.ensureLogin()` never throws: startup and a 401 from `/sync` retry with backoff (2 s doubling to 60 s) — quitting is not neutral, `startSync()` drops the first batch on purpose, so a restart loses every message that arrived while it was down.
+- **Login: one per start, token in memory.** Synapse rate-limits password logins per IP, so restarts should be rare and there is no token cache; a fixed `device_id` keeps one device. Accounts are created by the server admin; kklaw never registers. `MatrixClient.ensureLogin()` retries with backoff (2 s doubling to 60 s) on transport errors — a 401 from `/sync` logs in again in place — because quitting is not neutral: `startSync()` drops the first batch on purpose, so a restart loses every message that arrived while it was down. A bug (anything that is not the server answering or the connection failing) still fails fast.
 - **The sync loop never ends.** Other errors (network, 5xx, 403) log and retry after `SYNC_RETRY_MS` (5 s); `M_UNKNOWN_POS` (a `since` the server forgot during a long outage) resets `since` and continues. The `FATAL` exit in the wiring is now only a bug guard.
 - **One user, one room**: `accepts()` is the whole access control. No reply to strangers (silent), invites from others ignored.
 - **Bot messages need `formatted_body`**: Element does not render Markdown in incoming messages. Pi's Markdown goes through `Bun.markdown.html`; command output uses `<pre>` (`fmt: "md" | "pre"`).
@@ -127,8 +127,6 @@ Bun auto-loads `.env` from the project root (the directory containing `package.j
 | `UPLOAD_DIR` | where attachments from the user are saved | — (uploads refused if unset) |
 | `OUTBOX_DIR` | files pi copies here are sent to the user, then deleted | `~/.pi/agent/outbox/` |
 
-Runtime state: `.matrix-token.json` (cached access token, gitignored).
-
 All args except kklaw's own `-v`/`-vv`/`-vvv` are passed to pi (`spawnPi()`); a `--` is optional and dropped (bun strips a `--` right after the script name anyway):
 
 ```bash
@@ -140,6 +138,8 @@ bun run index.ts -v --provider opencode-go --model minimax-m2.5 --no-session -e 
 ```bash
 bun install        # install dev dependencies (types only; nothing at runtime)
 bun run index.ts   # start the gateway
+bun build --compile --outfile kklaw index.ts   # single self-contained binary (~100 MB);
+                   # loads .env from the CWD
 bun test           # run tests (no network: Matrix is a stubbed fetch, pi is fake). A sync
                    # test ends by parking the never-returning loop on a fetch that never resolves.
 ```
