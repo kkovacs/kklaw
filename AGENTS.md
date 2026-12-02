@@ -53,7 +53,8 @@ Every `get_state` response stores `sessionId` in `Gateway.currentSessionId`, so 
 ## Key design decisions
 
 - **No Matrix SDK**: `matrix.ts` is ~250 lines of `fetch`. The SDKs pull in far more than a one-room bot needs. Unencrypted rooms only (XXX: no E2EE).
-- **Login is cached** in `.matrix-token.json` (keyed by homeserver+user+device; validated with `whoami`): Synapse rate-limits password logins per IP, so a restart loop would lock the bot out. Fixed `device_id` keeps one device. Accounts are created by the server admin; kklaw never registers.
+- **Login is cached** in `.matrix-token.json` (keyed by homeserver+user+device; validated with `whoami`): Synapse rate-limits password logins per IP, so a restart loop would lock the bot out. Fixed `device_id` keeps one device. Accounts are created by the server admin; kklaw never registers. `MatrixClient.ensureLogin()` never throws: startup and a 401 from `/sync` retry with backoff (2 s doubling to 60 s) — quitting is not neutral, `startSync()` drops the first batch on purpose, so a restart loses every message that arrived while it was down.
+- **The sync loop never ends.** Other errors (network, 5xx, 403) log and retry after `SYNC_RETRY_MS` (5 s); `M_UNKNOWN_POS` (a `since` the server forgot during a long outage) resets `since` and continues. The `FATAL` exit in the wiring is now only a bug guard.
 - **One user, one room**: `accepts()` is the whole access control. No reply to strangers (silent), invites from others ignored.
 - **Bot messages need `formatted_body`**: Element does not render Markdown in incoming messages. Pi's Markdown goes through `Bun.markdown.html`; command output uses `<pre>` (`fmt: "md" | "pre"`).
 - **Uploads are "save and tell pi the path"**: one code path for photos, files, voice, video. Pi opens the file itself, so no base64 `ImageContent` (XXX if a model can't view images from a path). Filenames are user-controlled: `basename` + `[\w.-]` whitelist (no spaces, the path goes into a prompt) keep them inside `UPLOAD_DIR`. Only unencrypted rooms (`content.url`).
@@ -139,7 +140,8 @@ bun run index.ts -v --provider opencode-go --model minimax-m2.5 --no-session -e 
 ```bash
 bun install        # install dev dependencies (types only; nothing at runtime)
 bun run index.ts   # start the gateway
-bun test           # run tests (no network: Matrix is a stubbed fetch, pi is fake)
+bun test           # run tests (no network: Matrix is a stubbed fetch, pi is fake). A sync
+                   # test ends by parking the never-returning loop on a fetch that never resolves.
 ```
 
 ## Guidelines for working with the User:

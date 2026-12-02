@@ -4,11 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MatrixClient, MatrixError, splitText, tablesToCode, MAX_BYTES } from "../matrix";
 
-// Stub fetch: `handler` gets (method, path, body) and returns [status, json].
+// Stub fetch: `handler` gets (method, path, body) and returns [status, json], or HANG.
+// HANG parks the caller forever: startSync() never returns, so a sync test ends by
+// hanging its next request instead of awaiting a promise that cannot settle.
 type Req = { method: string; path: string; body: any; auth?: string; bytes: number; type?: string };
+const HANG = "hang";
 const realFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = realFetch; });
-function stub(handler: (r: Req) => [number, unknown]): Req[] {
+function stub(handler: (r: Req) => [number, unknown] | typeof HANG): Req[] {
   const reqs: Req[] = [];
   globalThis.fetch = (async (url: string, init: RequestInit) => {
     const r: Req = {
@@ -19,10 +22,16 @@ function stub(handler: (r: Req) => [number, unknown]): Req[] {
       bytes: init.body ? Buffer.byteLength(init.body as string) : 0,
     };
     reqs.push(r);
-    const [status, json] = handler(r);
+    const out = handler(r);
+    if (out === HANG) return new Promise(() => {});
+    const [status, json] = out;
     return new Response(JSON.stringify(json), { status });
   }) as unknown as typeof fetch;
   return reqs;
+}
+// Sync callbacks are fire-and-forget; wait for them instead of for startSync().
+async function until(cond: () => boolean, ms = 1000): Promise<void> {
+  for (const end = Date.now() + ms; !cond() && Date.now() < end;) await Bun.sleep(2);
 }
 const client = (token = "tok") => Object.assign(new MatrixClient("https://hs.example/"), { token, userId: "@bot:hs" });
 
@@ -303,7 +312,7 @@ describe("login", () => {
     const file = tmp(); saved(file);
     const reqs = stub((r) => r.path === "/account/whoami" ? [200, { user_id: "@bot:hs" }] : [500, {}]);
     const c = new MatrixClient("https://hs.example");
-    await c.login(opts(file));
+    await c.ensureLogin(opts(file));
     expect(reqs.map((r) => r.path)).toEqual(["/account/whoami"]);
     expect([c.token, c.userId]).toEqual(["old", "@bot:hs"]);
   });
@@ -313,7 +322,7 @@ describe("login", () => {
     const reqs = stub((r) => r.path === "/account/whoami" ? [401, { errcode: "M_UNKNOWN_TOKEN" }]
       : [200, { access_token: "fresh", user_id: "@bot:hs" }]);
     const c = new MatrixClient("https://hs.example");
-    await c.login(opts(file));
+    await c.ensureLogin(opts(file));
     expect(reqs[1]!.body).toMatchObject({ type: "m.login.password", identifier: { user: "bot" }, password: "pw", device_id: "kklaw" });
     expect(JSON.parse(readFileSync(file, "utf8")).token).toBe("fresh");
   });
@@ -321,8 +330,19 @@ describe("login", () => {
   it("ignores a cache written for another user or device", async () => {
     const file = tmp(); saved(file, { user: "someone-else" });
     const reqs = stub(() => [200, { access_token: "fresh", user_id: "@bot:hs" }]);
-    await new MatrixClient("https://hs.example").login(opts(file));
+    await new MatrixClient("https://hs.example").ensureLogin(opts(file));
     expect(reqs.map((r) => r.path)).toEqual(["/login"]);
+  });
+
+  it("retries instead of throwing when the server is down (or an auth proxy answers 401)", async () => {
+    const file = tmp();
+    let n = 0;
+    const reqs = stub(() => (++n <= 3 ? [503, { errcode: "M_UNAVAILABLE" }] : [200, { access_token: "fresh", user_id: "@bot:hs" }]));
+    const c = new MatrixClient("https://hs.example");
+    c.loginRetryMs = 2; // the real backoff starts at 2s and doubles
+    await c.ensureLogin(opts(file));
+    expect(reqs.length).toBe(4);
+    expect(c.token).toBe("fresh");
   });
 });
 
@@ -338,33 +358,86 @@ describe("sync", () => {
         msg("@bot:hs", "mine"), msg("@me:hs", "new"),
         msg("@me:hs", "fixed", { "m.relates_to": { rel_type: "m.replace" } })] } } } } },
     ];
-    const reqs = stub(() => batches.length ? [200, batches.shift()] : [401, { errcode: "M_UNKNOWN_TOKEN" }]);
+    const reqs = stub(() => batches.length ? [200, batches.shift()] : HANG);
     const seen: string[] = [];
-    await expect(client().startSync({
+    void client().startSync({
       onReady: () => seen.push("ready"),
       onInvite: (room, who) => { seen.push(`invite ${room} ${who}`); },
       onMessage: (m) => seen.push(`${m.body}${m.edit ? " (edit)" : ""}`),
-    })).rejects.toBeInstanceOf(MatrixError); // 401 is fatal, not retried
+    });
+    await until(() => seen.length === 4);
     expect(seen).toEqual(["invite !inv:hs @me:hs", "ready", "new", "fixed (edit)"]);
     expect(reqs[1]!.path).toContain("since=s1");
   });
 });
 
 describe("sync resilience", () => {
+  const msg = (body: string) => ({ type: "m.room.message", sender: "@me:hs", event_id: `$${body}`, content: { msgtype: "m.text", body } });
+
   it("a failed invite (403 on join) is logged and skipped: the loop keeps delivering messages", async () => {
     const batches: any[] = [
       { next_batch: "s1", rooms: { invite: { "!stale:hs": { invite_state: { events: [{ type: "m.room.member", state_key: "@bot:hs", sender: "@me:hs" }] } } } } },
-      { next_batch: "s2", rooms: { join: { "!r:hs": { timeline: { events: [
-        { type: "m.room.message", sender: "@me:hs", event_id: "$1", content: { msgtype: "m.text", body: "still alive" } }] } } } } },
+      { next_batch: "s2", rooms: { join: { "!r:hs": { timeline: { events: [msg("still alive")] } } } } },
     ];
-    stub(() => batches.length ? [200, batches.shift()] : [401, { errcode: "M_UNKNOWN_TOKEN" }]);
+    stub(() => batches.length ? [200, batches.shift()] : HANG);
     const seen: string[] = [];
-    await expect(client().startSync({
+    void client().startSync({
       onReady: () => {},
       onInvite: () => { throw new MatrixError(403, "M_FORBIDDEN", "nope"); },
       onMessage: (m) => seen.push(m.body),
-    })).rejects.toThrow("M_UNKNOWN_TOKEN"); // only /sync's own 401 ends the loop
+    });
+    await until(() => seen.length === 1);
     expect(seen).toEqual(["still alive"]);
+  });
+
+  it("a 401 is not fatal: it logs in again and resumes syncing", async () => {
+    const steps: any[] = [
+      [200, { next_batch: "s1", rooms: {} }],
+      [401, { errcode: "M_UNKNOWN_TOKEN", error: "soft logout" }], // proxy restart
+      [200, { next_batch: "s2", rooms: { join: { "!r:hs": { timeline: { events: [msg("after the outage")] } } } } }],
+    ];
+    let logins = 0;
+    const reqs = stub((r) => {
+      if (r.path === "/login") { logins++; return [200, { access_token: `tok${logins}`, user_id: "@bot:hs" }]; }
+      return steps.length ? steps.shift() : HANG;
+    });
+    const c = client();
+    await c.ensureLogin({ user: "bot", password: "pw", deviceId: "kklaw" });
+    const seen: string[] = [];
+    void c.startSync({ onReady: () => seen.push("ready"), onInvite: () => {}, onMessage: (m) => seen.push(m.body) });
+    await until(() => seen.length === 2);
+    expect(seen).toEqual(["ready", "after the outage"]);
+    // (a 6th request, parked on HANG, may already be in flight)
+    expect(reqs.slice(0, 5).map((r) => r.path.split("?")[0])).toEqual(["/login", "/sync", "/sync", "/login", "/sync"]);
+    expect(reqs[4]!.auth).toBe("Bearer tok2"); // the retried sync uses the new token
+  });
+
+  it("a stale since token (M_UNKNOWN_POS) is dropped without losing the recovery batch", async () => {
+    const steps: any[] = [
+      [200, { next_batch: "s1", rooms: {} }],
+      [400, { errcode: "M_UNKNOWN_POS" }],
+      [200, { next_batch: "s9", rooms: { join: { "!r:hs": { timeline: { events: [msg("late but delivered")] } } } } }],
+    ];
+    const reqs = stub(() => (steps.length ? steps.shift() : HANG));
+    const seen: string[] = [];
+    void client().startSync({ onReady: () => seen.push("ready"), onInvite: () => {}, onMessage: (m) => seen.push(m.body) });
+    await until(() => seen.length === 2);
+    expect(seen).toEqual(["ready", "late but delivered"]); // not treated as a first batch
+    expect(reqs[1]!.path).toContain("since=s1");
+    expect(reqs[2]!.path).not.toContain("since="); // reset: no since at all
+    expect(reqs[3]!.path).toContain("since=s9");
+  });
+
+  it("other errors (network, 5xx, 403) retry after syncRetryMs instead of ending the loop", async () => {
+    const steps: any[] = [[503, {}], [403, { errcode: "M_FORBIDDEN" }], [200, { next_batch: "s1", rooms: {} }]];
+    const reqs = stub(() => (steps.length ? steps.shift() : HANG));
+    const c = client();
+    c.syncRetryMs = 2;
+    const seen: string[] = [];
+    void c.startSync({ onReady: () => seen.push("ready"), onInvite: () => {}, onMessage: () => {} });
+    await until(() => seen.length === 1);
+    expect(seen).toEqual(["ready"]);
+    expect(reqs.length).toBeGreaterThanOrEqual(3); // 503, 403, then the first real batch
   });
 });
 

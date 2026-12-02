@@ -27,6 +27,13 @@ export interface ChatApi {
 // crash (or a run with no message for this long) leaves it differently.
 const TYPING_MS = 120000;
 
+// A failed /sync is cheap (a GET with a dead token), so retry quickly.
+// Password logins are rate-limited per IP (see ensureLogin), so those back off
+// instead.
+const SYNC_RETRY_MS = 5000;
+const LOGIN_RETRY_MS = 2000; // first re-login wait, doubling up to...
+const LOGIN_MAX_MS = 60000; // ...this (Synapse: burst 5, then retry_after_ms on 429)
+
 export class MatrixError extends Error {
   constructor(public status: number, public errcode: string, message: string) {
     super(`${status} ${errcode}: ${message}`);
@@ -119,7 +126,10 @@ function content(text: string, fmt: Fmt, notice = false): Record<string, unknown
 export class MatrixClient implements ChatApi {
   token = "";
   userId = "";
+  private creds: { user: string; password: string; deviceId: string; tokenFile?: string } | null = null;
   retypeMs = 1000; // a field so tests can shorten it
+  syncRetryMs = SYNC_RETRY_MS; // ditto; the real backoff would make the tests wait
+  loginRetryMs = LOGIN_RETRY_MS;
   private typingRoom = ""; // room where typing is on ("" = off)
   private retypeTimer: ReturnType<typeof setTimeout> | null = null;
   constructor(public base: string) {
@@ -153,10 +163,29 @@ export class MatrixClient implements ChatApi {
   // tokenFile, and password-login only if the server rejects it. A fixed
   // device_id keeps all logins on one device instead of piling up new ones.
   // Accounts are created by the server admin; kklaw never registers.
-  async login(opts: { user: string; password: string; deviceId: string; tokenFile?: string }): Promise<void> {
-    if (opts.tokenFile && (await this.loadToken(opts))) return;
-    await this.loginFresh(opts);
-    if (opts.tokenFile) writeFileSync(opts.tokenFile, JSON.stringify({ base: this.base, user: opts.user, deviceId: opts.deviceId, token: this.token, userId: this.userId }), { mode: 0o600 });
+  // Never throws: an unreachable homeserver, a proxy answering 401, or a rejected
+  // password is retried with backoff (2s doubling to 60s) until it works, because a
+  // dead daemon misses messages for good (startSync drops the batch it wakes up to).
+  // Callers: index.ts startup wiring, startSync() after a 401.
+  async ensureLogin(opts: { user: string; password: string; deviceId: string; tokenFile?: string }): Promise<void> {
+    this.creds = opts;
+    for (let wait = this.loginRetryMs; ; wait = Math.min(wait * 2, LOGIN_MAX_MS)) {
+      try {
+        if (opts.tokenFile && (await this.loadToken(opts))) return;
+        await this.loginFresh(opts);
+        this.saveToken();
+        return;
+      } catch (err) {
+        console.error(`[matrix] login failed: ${err instanceof Error ? err.message : String(err)}; retry in ${wait / 1000}s`);
+        await Bun.sleep(wait);
+      }
+    }
+  }
+
+  private saveToken(): void {
+    const c = this.creds;
+    if (!c?.tokenFile) return;
+    writeFileSync(c.tokenFile, JSON.stringify({ base: this.base, user: c.user, deviceId: c.deviceId, token: this.token, userId: this.userId }), { mode: 0o600 });
   }
 
   // True if the cached token for this exact server/user/device still works.
@@ -187,8 +216,9 @@ export class MatrixClient implements ChatApi {
   }
 
   // Long-poll loop; never returns. The first sync only collects invites (old
-  // messages are dropped, like Telegram's drop_pending_updates). A 401/403
-  // is fatal (fail fast); other errors back off and retry.
+  // messages are dropped, like Telegram's drop_pending_updates). Errors never end
+  // the loop: a 401 logs in again (the token was rejected), a stale since token is
+  // dropped, anything else retries.
   async startSync(h: {
     onMessage(m: { roomId: string; eventId: string; sender: string; msgtype: string; body: string; edit: boolean; content: Record<string, any> }): void;
     onInvite(roomId: string, inviter: string): void | Promise<void>;
@@ -200,11 +230,15 @@ export class MatrixClient implements ChatApi {
       room: { ephemeral: { types: [] }, account_data: { types: [] }, state: { types: [] }, timeline: { types: ["m.room.message"] } },
     });
     let since = "";
+    // Not `!since`: resetting since below (M_UNKNOWN_POS) must not turn a recovery batch
+    // into a "first" one, or its messages would be dropped right when they are all we have.
+    let first = true;
     for (;;) {
       try {
         const q = `/sync?timeout=30000&filter=${encodeURIComponent(filter)}${since ? `&since=${since}` : ""}`;
         const r = await this.call("GET", q, undefined, 60000);
-        const first = !since;
+        const wasFirst = first;
+        first = false;
         since = r.next_batch;
         for (const [roomId, room] of Object.entries<any>(r.rooms?.invite ?? {})) {
           const ev = (room.invite_state?.events ?? []).find((e: any) => e.type === "m.room.member" && e.state_key === this.userId);
@@ -213,7 +247,7 @@ export class MatrixClient implements ChatApi {
             console.error(`[matrix] invite to ${roomId} failed: ${err instanceof Error ? err.message : String(err)}`);
           }
         }
-        if (first) { h.onReady(); continue; }
+        if (wasFirst) { h.onReady(); continue; }
         for (const [roomId, room] of Object.entries<any>(r.rooms?.join ?? {})) {
           for (const e of room.timeline?.events ?? []) {
             if (e.sender === this.userId) continue;
@@ -225,9 +259,22 @@ export class MatrixClient implements ChatApi {
           }
         }
       } catch (err) {
-        if (err instanceof MatrixError && (err.status === 401 || err.status === 403)) throw err;
-        console.error(`[matrix] sync error: ${err instanceof Error ? err.message : String(err)}; retry in 5s`);
-        await Bun.sleep(5000);
+        // 401: the token was rejected (soft logout, auth proxy restarting, server reset).
+        // ensureLogin blocks until it has a working token again, backing off its own
+        // password attempts; a 403 is an account/room permission problem, not a login one.
+        if (err instanceof MatrixError && err.status === 401 && this.creds) {
+          console.error(`[matrix] sync rejected (${err.message}); logging in again`);
+          await this.ensureLogin(this.creds);
+          console.error("[matrix] logged in again; resuming sync");
+          continue;
+        }
+        // After a long outage the server may have dropped our sync position.
+        if (err instanceof MatrixError && err.errcode === "M_UNKNOWN_POS") {
+          since = "";
+          continue;
+        }
+        console.error(`[matrix] sync error: ${err instanceof Error ? err.message : String(err)}; retry in ${this.syncRetryMs / 1000}s`);
+        await Bun.sleep(this.syncRetryMs);
       }
     }
   }

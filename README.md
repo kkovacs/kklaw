@@ -109,9 +109,6 @@ There is no _kklaw-embedded_ way for Pi to send files back to you (yet). But opt
 
 Notes:
 
-- **Login is cached.** Synapse rate-limits password logins per IP, so `kklaw` keeps its access token in `.matrix-token.json` (gitignored, mode 600) and only logs in again when the server rejects it. A crash/restart loop is therefore safe. Delete the file to force a fresh login.
-- **Streaming = edits.** Each streamed update is a message edit, which counts against the server's message rate limit. On Synapse a private bot server may want `rc_message: {per_second: 5, burst_count: 50}`.
-- **Commands.** There is no command menu in Matrix; `kklaw` just recognizes `/commands` in text. Element Web may ask "unknown command, send as message?" — typing `//new` sends a literal `/new` without the dialog. (Not verified against current Element versions.)
 - **Tables** are sent as aligned monospace blocks: mobile clients (Element X) don't render HTML tables.
 - **Long text** is split into several messages at about 12 KB (Matrix events are capped at 64 KiB; an edit carries the text three times, and CJK/emoji take 3-4 bytes per character).
 - **Raw HTML** in replies is shown literally (escaped), so `<b>` in prose stays visible.

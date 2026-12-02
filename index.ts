@@ -973,7 +973,8 @@ if (import.meta.main) {
   const deviceId = process.env.MATRIX_DEVICE_ID || "kklaw";
 
   const client = new MatrixClient(homeserver);
-  await client.login({ user, password, deviceId, tokenFile: join(import.meta.dir, ".matrix-token.json") });
+  // Never throws: retries (2s backoff) until the homeserver gives us a token.
+  await client.ensureLogin({ user, password, deviceId, tokenFile: join(import.meta.dir, ".matrix-token.json") });
   console.error(`[matrix] logged in as ${client.userId}, allowed user ${allowedUser}`);
 
   dbg(1, `PI_PATH=${PI_PATH}`);
@@ -1048,10 +1049,17 @@ if (import.meta.main) {
   });
 
   await ready;
-  if (!gateway.homeRoom) {
-    gateway.homeRoom = (await client.findDm(allowedUser)) ?? (await client.createDm(allowedUser));
-    console.error(`[matrix] home room ${gateway.homeRoom}`);
+  // The server can drop between the first sync and here; losing the daemon over it
+  // costs every message until it is back, so retry instead of escaping to exit(1).
+  while (!gateway.homeRoom) {
+    try {
+      gateway.homeRoom = (await client.findDm(allowedUser)) ?? (await client.createDm(allowedUser));
+    } catch (err) {
+      console.error(`[matrix] home room: ${err instanceof Error ? err.message : String(err)}; retry in 5s`);
+      await Bun.sleep(5000);
+    }
   }
+  console.error(`[matrix] home room ${gateway.homeRoom}`);
 
   const upDir = uploadDir();
   if (upDir) await mkdir(upDir, { recursive: true, mode: 0o700 });
