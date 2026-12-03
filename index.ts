@@ -278,7 +278,7 @@ export class Gateway {
         const parts = entries.map(([n, c]) => c > 1 ? `${n} ×${c}` : n);
         const text = `🔧 ${total} tools used: ${parts.join(', ')}`;
         this.turnToolCounts.clear();
-        this.api.send(this.currentChatId, text)
+        this.api.send(this.currentChatId, text, undefined, true)
           .catch((err) => {
             console.error(`[matrix] tool summary send failed: ${err instanceof Error ? err.message : String(err)}`);
           });

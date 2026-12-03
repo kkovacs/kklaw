@@ -19,8 +19,8 @@ export function fakeApi(): { api: ChatApi; calls: Call[]; typings: () => number;
   let typings = 0; // counted apart: the gateway emits typing on nearly every event
   let n = 0;
   const api: ChatApi = {
-    send: async (room, text, fmt) => { calls.push(["send", room, text, fmt]); return `$e${++n}`; },
-    edit: async (room, id, text, fmt) => { calls.push(["edit", room, id, text, fmt]); },
+    send: async (room, text, fmt, notice = false) => { calls.push(["send", room, text, fmt, notice]); return `$e${++n}`; },
+    edit: async (room, id, text, fmt, notice = false) => { calls.push(["edit", room, id, text, fmt, notice]); },
     typing: async (room, on = true) => { if (on) typings++; else calls.push(["typing off", room]); },
     react: async (room, id, emoji) => { calls.push(["react", room, id, emoji]); },
     sendFile: async (room, name, bytes, mime) => { calls.push(["sendFile", room, name, bytes.toString(), mime]); },

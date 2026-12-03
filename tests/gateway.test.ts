@@ -91,7 +91,7 @@ describe("streaming a reply", () => {
       { type: "message_end", message: { stopReason: "error", errorMessage: "boom" } },
       { type: "agent_end", messages: [{ stopReason: "error", errorMessage: "boom" }] });
     const errors = calls.filter((c) => JSON.stringify(c).includes("Error: boom"));
-    expect(errors).toEqual([["send", ROOM, "❌ Error: boom", undefined]]);
+    expect(errors).toEqual([["send", ROOM, "❌ Error: boom", undefined, false]]);
   });
 
   it("a tool-call-only message creates no chat message at all (no 'Message deleted' tombstones)", async () => {
@@ -128,9 +128,10 @@ describe("streaming a reply", () => {
       { type: "tool_execution_end", toolName: "bash", toolCallId: "t1" },
       { type: "agent_end", messages: [] });
     await settle();
-    expect(calls).toContainEqual(["send", ROOM, "🔧 bash ls -la", undefined]);
-    expect(calls).toContainEqual(["edit", ROOM, "$e1", "✅ bash ls -la", undefined]);
-    expect(calls).toContainEqual(["send", ROOM, "🔧 1 tools used: bash", undefined]);
+    // all tool noise is m.notice (no push notification): starts, their ✅ edits, the summary
+    expect(calls).toContainEqual(["send", ROOM, "🔧 bash ls -la", undefined, true]);
+    expect(calls).toContainEqual(["edit", ROOM, "$e1", "✅ bash ls -la", undefined, true]);
+    expect(calls).toContainEqual(["send", ROOM, "🔧 1 tools used: bash", undefined, true]);
   });
 
   it("forwards extension notify events, ignores other UI requests", async () => {
@@ -253,7 +254,7 @@ describe("slash commands and !bash", () => {
       { type: "bash", command: "echo hi" },
       { type: "bash", command: "echo hi", excludeFromContext: true },
     ]);
-    expect(calls).toContainEqual(["send", ROOM, "Exit code: 0\n\nhi\n", "pre"]);
+    expect(calls).toContainEqual(["send", ROOM, "Exit code: 0\n\nhi\n", "pre", false]);
   });
 
   describe("/re", () => {
