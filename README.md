@@ -152,12 +152,19 @@ bun run index.ts --continue -e ~/pi-ext/my-extension.ts
 
 ## Start on boot
 
-You can use `cron` and `tmux` (or anything else).
+You can use `cron` and `tmux or GNU `screen` (or anything else).
 
 This example runs in a loop with a 5 sec backoff, so to restart `kklaw` just send it `/quit`. If you want a fresh session on every restart, remove `--continue`. If you just hate sessions, add `--no-session`. If you want extensions, keep adding `-e`s. These are all just `pi`'s options.
 
+With tmux:
+
 ```
 @reboot tmux new-session -d -s kklaw 'cd ~/workspace/; while true; do ( set -a ; . .env ; set +a ; bun run ~/kklaw/index.ts -v --continue ; sleep 5 ); done'
+```
+With GNU screen:
+
+```
+@reboot flock /tmp/kk-screen.lock -c "screen -X screen -t kklaw bash -i || screen -dm -t kklaw bash -i; sleep 1; screen -X stuff 'cd ~/workspace; set -a; . .env; set +a; while true; do bun run ~/kklaw/index.ts -v --continue; sleep 5; done^M'"
 ```
 
 ## Single binary
